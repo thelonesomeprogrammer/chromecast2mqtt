@@ -1,4 +1,4 @@
-use tracing::{debug, info, warn, error};
+use tracing::{debug, info, warn};
 use crate::types::DiscoveredDevice;
 use crate::config::DiscoveryBackend;
 
@@ -21,6 +21,10 @@ pub fn start_discovery(
             return start_zeroconf(tx);
             #[cfg(not(feature = "zeroconf"))]
             anyhow::bail!("zeroconf backend selected but feature is not enabled");
+        }
+        DiscoveryBackend::None => {
+            info!("mDNS discovery disabled; using only statically configured devices");
+            Ok(())
         }
     }
 }
@@ -157,7 +161,7 @@ fn start_zeroconf(tx: tokio::sync::mpsc::Sender<crate::types::DiscoveryEvent>) -
         let event_loop = match browser.browse_services() {
             Ok(el) => el,
             Err(e) => {
-                error!("Failed to start Zeroconf browser: {}. Ensure Avahi (Linux) or Bonjour (Windows) is running.", e);
+                tracing::error!("Failed to start Zeroconf browser: {}. Ensure Avahi (Linux) or Bonjour (Windows) is running.", e);
                 return;
             }
         };

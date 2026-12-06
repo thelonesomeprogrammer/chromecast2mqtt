@@ -46,7 +46,16 @@ async fn run_device_loop(
         );
 
         let receiver = Receiver::new();
-        match receiver.connect(&device.address).await {
+        let connected = match resolve_address(&device.address).await {
+            Ok(ip) => {
+                if ip != device.address {
+                    debug!("[{}] {} resolved to {}", device.friendly_name, device.address, ip);
+                }
+                receiver.connect(&ip).await.map_err(anyhow::Error::from)
+            }
+            Err(e) => Err(e),
+        };
+        match connected {
             Ok(_) => {
                 info!("[{}] Connected", device.friendly_name);
                 match handle_connection(&device, &receiver, &state_tx, &mut cmd_rx, &mut local).await {
@@ -80,11 +89,13 @@ async fn run_device_loop(
             state: DeviceState::default(),
         };
         // LOSSY: Use try_send for state updates to avoid deadlocking if MQTT is blocked.
-        if let Err(e) = state_tx.try_send(offline) {
-            warn!(
+        match state_tx.try_send(offline) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return, // bridge shut down
+            Err(e) => warn!(
                 "[{}] Failed to send offline state (channel full): {}",
                 device.friendly_name, e
-            );
+            ),
         }
 
         info!(
@@ -93,16 +104,25 @@ async fn run_device_loop(
             reconnect_delay.as_secs()
         );
 
-        // During sleep, we still need to listen for UpdateAddress commands
-        // so we don't wait 15s to reconnect to a newly discovered IP.
-        tokio::select! {
-            _ = tokio::time::sleep(reconnect_delay) => {}
-            cmd = cmd_rx.recv() => {
-                if let Some(DeviceCommand::UpdateAddress { address, port }) = cmd {
-                    info!("[{}] IP address updated during sleep to {}:{}, reconnecting now", device.friendly_name, address, port);
-                    device.address = address;
-                    device.port = port;
-                }
+        // While waiting, still react to address updates so a newly discovered IP
+        // is used right away. Other commands can't be executed while offline.
+        let sleep = tokio::time::sleep(reconnect_delay);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(DeviceCommand::UpdateAddress { address, port }) => {
+                        info!("[{}] Address updated during wait to {}:{}, reconnecting now", device.friendly_name, address, port);
+                        device.address = address;
+                        device.port = port;
+                        break;
+                    }
+                    Some(other) => {
+                        warn!("[{}] Device offline; ignoring command {}", device.friendly_name, other);
+                    }
+                    None => return, // bridge shut down
+                },
             }
         }
     }
@@ -191,6 +211,84 @@ async fn handle_connection(
             }
         }
     }
+}
+
+/// Turn a configured host (IP address or DNS name) into an IP address string, as
+/// required by `cast_sender`. Names are resolved on every (re)connect, so a device
+/// whose DHCP lease changed is found again.
+pub async fn resolve_address(host: &str) -> anyhow::Result<String> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(host.to_string());
+    }
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((host, crate::config::CAST_PORT))
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot resolve '{}': {}", host, e))?
+            .collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .map(|a| a.ip().to_string())
+        .ok_or_else(|| anyhow::anyhow!("'{}' resolved to no addresses", host))
+}
+
+/// True for a request whose reply was not matched by request ID. The device usually
+/// still acted on it, and its status update arrives through the listener loop.
+fn is_unanswered(e: &cast_sender::Error) -> bool {
+    matches!(e, cast_sender::Error::ResponseTimeout)
+}
+
+/// Return the current media session ID, asking the device for it if unknown.
+///
+/// `send_request` hands back the reply matched by request ID, so the status can be
+/// applied here directly (the listener loop is blocked while a command runs).
+async fn ensure_media_session(
+    receiver: &Receiver,
+    app: &App,
+    local: &mut LocalState,
+) -> anyhow::Result<i32> {
+    if let Some(id) = local.media_session_id {
+        return Ok(id);
+    }
+    let response = receiver
+        .send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default()))
+        .await?;
+    if let Payload::Media(MediaPayload::MediaStatus(status)) = response.payload {
+        if let Some(entry) = status.status.first() {
+            apply_media_status(entry, local);
+        }
+    }
+    local
+        .media_session_id
+        .ok_or_else(|| anyhow::anyhow!("no active media session"))
+}
+
+/// Send play / pause / stop for the current media session.
+async fn media_control(
+    receiver: &Receiver,
+    friendly_name: &str,
+    local: &mut LocalState,
+    label: &str,
+    make: fn(RequestData) -> MediaPayload,
+) -> anyhow::Result<()> {
+    let app = local
+        .app
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("no active app"))?;
+    let session_id = ensure_media_session(receiver, &app, local).await?;
+    if let Err(e) = receiver
+        .send_request(&app, make(RequestData { media_session_id: Some(session_id) }))
+        .await
+    {
+        if is_unanswered(&e) {
+            debug!("[{}] {} sent; no direct reply", friendly_name, label);
+        } else {
+            return Err(e.into());
+        }
+    }
+    info!("[{}] {}", friendly_name, label);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -307,98 +405,18 @@ async fn execute_command(
 ) -> anyhow::Result<()> {
     match cmd {
         DeviceCommand::Play => {
-            let app = local
-                .app
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("no active app"))?;
-            
-            let session_id = if let Some(id) = local.media_session_id {
-                id
-            } else {
-                debug!("[{}] No session ID, fetching media status…", friendly_name);
-                let _ = receiver.send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default())).await;
-                // Wait a tiny bit for the response to be processed by the other loop
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                local.media_session_id.ok_or_else(|| anyhow::anyhow!("no active media session after status fetch"))?
-            };
-
-            if let Err(e) = receiver
-                .send_request(app, MediaPayload::Play(RequestData { media_session_id: Some(session_id) }))
-                .await
-            {
-                let err_msg = e.to_string();
-                if err_msg.contains("Did not receive request response") {
-                    debug!("[{}] Play request sent, but response was handled by the listener loop.", friendly_name);
-                } else {
-                    warn!("[{}] Play failed: {}", friendly_name, e);
-                    return Err(e.into());
-                }
-            }
-            info!("[{}] Play", friendly_name);
+            media_control(receiver, friendly_name, local, "Play", MediaPayload::Play).await?;
         }
         DeviceCommand::Pause => {
-            let app = local
-                .app
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("no active app"))?;
-
-            let session_id = if let Some(id) = local.media_session_id {
-                id
-            } else {
-                debug!("[{}] No session ID, fetching media status…", friendly_name);
-                let _ = receiver.send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default())).await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                local.media_session_id.ok_or_else(|| anyhow::anyhow!("no active media session after status fetch"))?
-            };
-
-            if let Err(e) = receiver
-                .send_request(app, MediaPayload::Pause(RequestData { media_session_id: Some(session_id) }))
-                .await
-            {
-                let err_msg = e.to_string();
-                if err_msg.contains("Did not receive request response") {
-                    debug!("[{}] Pause request sent, but response was handled by the listener loop.", friendly_name);
-                } else {
-                    warn!("[{}] Pause failed: {}", friendly_name, e);
-                    return Err(e.into());
-                }
-            }
-            info!("[{}] Pause", friendly_name);
+            media_control(receiver, friendly_name, local, "Pause", MediaPayload::Pause).await?;
         }
         DeviceCommand::Stop => {
-            let app = local
-                .app
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("no active app"))?;
-
-            let session_id = if let Some(id) = local.media_session_id {
-                id
-            } else {
-                debug!("[{}] No session ID, fetching media status…", friendly_name);
-                let _ = receiver.send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default())).await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                local.media_session_id.ok_or_else(|| anyhow::anyhow!("no active media session after status fetch"))?
-            };
-
-            if let Err(e) = receiver
-                .send_request(app, MediaPayload::Stop(RequestData { media_session_id: Some(session_id) }))
-                .await
-            {
-                let err_msg = e.to_string();
-                if err_msg.contains("Did not receive request response") {
-                    debug!("[{}] Stop request sent, but response was handled by the listener loop.", friendly_name);
-                } else {
-                    warn!("[{}] Stop failed: {}", friendly_name, e);
-                    return Err(e.into());
-                }
-            }
-            info!("[{}] Stop", friendly_name);
+            media_control(receiver, friendly_name, local, "Stop", MediaPayload::Stop).await?;
         }
         DeviceCommand::SetVolume { value } => {
             let level = (*value as f64) / 100.0;
             if let Err(e) = receiver.set_volume(level, local.muted).await {
-                let err_msg = e.to_string();
-                if err_msg.contains("Did not receive request response") {
+                if is_unanswered(&e) {
                     debug!("[{}] SetVolume request sent, but response was handled by the listener loop.", friendly_name);
                 } else {
                     return Err(e.into());
@@ -409,8 +427,7 @@ async fn execute_command(
         }
         DeviceCommand::SetMuted { muted } => {
             if let Err(e) = receiver.set_volume(local.volume as f64, *muted).await {
-                let err_msg = e.to_string();
-                if err_msg.contains("Did not receive request response") {
+                if is_unanswered(&e) {
                     debug!("[{}] SetMuted request sent, but response was handled by the listener loop.", friendly_name);
                 } else {
                     return Err(e.into());
@@ -459,8 +476,7 @@ async fn execute_command(
             );
 
             if let Err(e) = controller.load(media_info).await {
-                let err_msg = e.to_string();
-                if err_msg.contains("Did not receive request response") {
+                if is_unanswered(&e) {
                     debug!("[{}] Load request sent, but response was handled by the listener loop.", friendly_name);
                 } else {
                     warn!("[{}] Load failed: {}", friendly_name, e);

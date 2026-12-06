@@ -15,11 +15,23 @@ MQTT commands.
 - **Retained state** – publishes JSON to `{base_topic}/{device}/state` (retained)
 - **Playback control** – accepts JSON commands on `{base_topic}/{device}/set`
 - **Auto-reconnect** – reconnects automatically if a device becomes unreachable
+- **Static devices** – list devices by IP or hostname when mDNS can't reach them (e.g. Docker bridge networks)
+- **Availability topic** – `{base_topic}/status` is `online`/`offline`, also on crashes (MQTT Last Will)
 - **Configurable** via environment variables
 
 ---
 
 ## MQTT Topics
+
+### Bridge availability (published, retained)
+
+```
+{MQTT_BASE_TOPIC}/status
+```
+
+`online` while the bridge is connected, `offline` after a clean shutdown or —
+via the MQTT Last Will — when the bridge dies or loses its broker connection.
+A device's `"online": true` is only trustworthy while this topic is `online`.
 
 ### State (published, retained)
 
@@ -74,8 +86,9 @@ All configuration is through environment variables:
 |---------------------|-----------------------------|-----------------------------------------------|
 | `MQTT_URL`          | `mqtt://localhost:1883`     | MQTT broker URL                               |
 | `MQTT_BASE_TOPIC`   | `mqttcasters`               | MQTT topic prefix                             |
-| `DISCOVERY_BACKEND` | `mdns-sd`                   | mDNS backend (`mdns-sd` or `zeroconf`)        |
-| `DISCOVERY_TIMEOUT` | `10`                        | mDNS discovery window in seconds at startup   |
+| `MQTT_CLIENT_ID`    | `mqttcasters-<hostname>`    | MQTT client ID (must be unique per instance)  |
+| `DISCOVERY_BACKEND` | `mdns-sd`                   | `mdns-sd`, `zeroconf`, or `none` (static only) |
+| `CAST_DEVICES`      | *(empty)*                   | Static devices: `Name=host,Name2=host2`       |
 | `RECONNECT_DELAY`   | `15`                        | Seconds between reconnection attempts         |
 | `RUST_LOG`          | `info`                      | Log level (`trace`, `debug`, `info`, `warn`)  |
 
@@ -92,6 +105,48 @@ All configuration is through environment variables:
   - To use, enable the `zeroconf` feature during build and set `DISCOVERY_BACKEND=zeroconf`.
 
 ---
+
+## Static devices (no mDNS)
+
+mDNS uses multicast, which does not cross a normal Docker bridge network, VLANs
+or subnets. In those setups discovery finds nothing; list the devices instead:
+
+```
+DISCOVERY_BACKEND=none
+CAST_DEVICES=Living Room=192.168.1.20,Kitchen=kitchen-speaker.lan
+```
+
+- Entries are separated by `,` (or `;` / newlines); each is `Friendly Name=host`.
+  The friendly name sets the topic (`Living Room` → `living_room`).
+- `host` is an IP address or a DNS name. Names are resolved again on every
+  reconnect, so a DHCP reservation / local DNS name keeps working when the IP changes.
+- The Cast port is always 8009 (a limitation of the `cast-sender` crate, so speaker
+  groups are not supported).
+- The container needs a route to the devices on TCP 8009; nothing has to connect
+  *into* the container, so it can stay on an internal network behind a reverse proxy.
+
+Example `docker-compose.yml` where only the reverse proxy is exposed and the
+broker and mqttcasters share an internal network:
+
+```yaml
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    networks: [mqtt]          # reverse proxy forwards e.g. wss://mqtt.example.com to mosquitto:9001
+    volumes: [./mosquitto:/mosquitto/config]
+
+  mqttcasters:
+    image: gitea.marrinus.trade/thelonesomeprogrammer/mqttcaster:latest
+    restart: unless-stopped
+    networks: [mqtt]
+    environment:
+      MQTT_URL: mqtt://mqttcasters:${MQTT_PASSWORD}@mosquitto:1883
+      DISCOVERY_BACKEND: none
+      CAST_DEVICES: "Living Room=192.168.1.20,Kitchen=192.168.1.21"
+
+networks:
+  mqtt: {}
+```
 
 ## User Guide
 

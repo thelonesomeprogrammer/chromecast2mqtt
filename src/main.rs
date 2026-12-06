@@ -13,8 +13,11 @@ async fn main() -> anyhow::Result<()> {
     let cfg = config::Config::from_env()?;
 
     info!(
-        "mqttcasters starting  |  broker={}  base_topic={}  discovery={}s",
-        cfg.mqtt_url, cfg.base_topic, cfg.discovery_timeout_secs
+        "mqttcasters starting  |  broker={}  base_topic={}  discovery={:?}  static_devices={}",
+        config::redact_url(&cfg.mqtt_url),
+        cfg.base_topic,
+        cfg.discovery_backend,
+        cfg.static_devices()?.len()
     );
 
     bridge::run(cfg).await
