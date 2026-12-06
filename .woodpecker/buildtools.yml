@@ -2,10 +2,10 @@ steps:
   publish:
     image: woodpeckerci/plugin-docker-buildx
     settings:
-      repo: gitea.marrinus.trade/thelonesomeprogrammer/mqttcaster
+      repo: gitea.marrsus.dk/thelonesomeprogrammer/mqttcaster
       dockerfile: Dockerfile
       platforms: linux/amd64
-      registry: gitea.marrinus.trade
+      registry: gitea.marrsus.dk
       custom_dns: "8.8.8.8,1.1.1.1"
       username:
         from_secret: gittea_user
@@ -15,11 +15,11 @@ steps:
   publish-zeroconf:
     image: woodpeckerci/plugin-docker-buildx
     settings:
-      repo: gitea.marrinus.trade/thelonesomeprogrammer/mqttcasters
+      repo: gitea.marrsus.dk/thelonesomeprogrammer/mqttcasters
       dockerfile: Dockerfile.zeroconf
       tags: zeroconf
       platforms: linux/amd64
-      registry: gitea.marrinus.trade
+      registry: gitea.marrsus.dk
       custom_dns: "8.8.8.8,1.1.1.1"
       username:
         from_secret: gittea_user
