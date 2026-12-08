@@ -1,13 +1,14 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cast_sender::namespace::media::{
     GetStatusRequestData, Media as MediaPayload, MediaInformationBuilder,
     MusicTrackMediaMetadataBuilder, PlayerState, RequestData, StreamType,
 };
+use cast_sender::namespace::heartbeat::Heartbeat;
 use cast_sender::namespace::receiver::Receiver as ReceiverPayload;
 use cast_sender::{App, AppId, MediaController, Payload, Receiver, Response};
 use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender, channel};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::types::{DeviceCommand, DeviceState, DiscoveredDevice, PlayerStateLocal, StateUpdate};
 
@@ -32,6 +33,44 @@ pub fn spawn_device_thread(
     cmd_tx
 }
 
+/// How long a connection attempt (TCP + TLS + first ping/pong) may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often the connection is checked and a heartbeat ping is sent.
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
+/// Without any message from the device for this long, the connection is treated as dead.
+const SILENCE_LIMIT: Duration = Duration::from_secs(30);
+/// A command that failed because the connection dropped is retried after reconnecting,
+/// but only if it is not older than this (so music doesn't start long after the request).
+const PENDING_TTL: Duration = Duration::from_secs(60);
+/// A connection that stayed up this long re-enables an immediate reconnect.
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+
+/// A command waiting to be (re)sent once the device is reachable again.
+struct PendingCommand {
+    cmd: DeviceCommand,
+    since: Instant,
+}
+
+impl PendingCommand {
+    fn new(cmd: DeviceCommand) -> Self {
+        Self { cmd, since: Instant::now() }
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.since.elapsed() <= PENDING_TTL
+    }
+}
+
+/// Why [`handle_connection`] returned.
+enum ConnectionExit {
+    /// The command channel closed; the device task should end.
+    Shutdown,
+    /// A new address was discovered; reconnect to it.
+    AddressChanged { address: String, port: u16 },
+    /// The connection was lost; `retry` holds the command that was cut off, if any.
+    Lost { retry: Option<PendingCommand> },
+}
+
 async fn run_device_loop(
     mut device: DiscoveredDevice,
     state_tx: Sender<StateUpdate>,
@@ -39,6 +78,10 @@ async fn run_device_loop(
     reconnect_delay: Duration,
 ) {
     let mut local = LocalState::default();
+    // A command that should run as soon as the connection is back.
+    let mut pending: Option<PendingCommand> = None;
+    // Whether the next failure may reconnect at once instead of waiting.
+    let mut fast_reconnect = true;
     loop {
         info!(
             "[{}] Connecting to {}:{}…",
@@ -51,19 +94,35 @@ async fn run_device_loop(
                 if ip != device.address {
                     debug!("[{}] {} resolved to {}", device.friendly_name, device.address, ip);
                 }
-                receiver.connect(&ip).await.map_err(anyhow::Error::from)
+                match tokio::time::timeout(CONNECT_TIMEOUT, receiver.connect(&ip)).await {
+                    Ok(res) => res.map_err(anyhow::Error::from),
+                    Err(_) => Err(anyhow::anyhow!(
+                        "timed out after {} s",
+                        CONNECT_TIMEOUT.as_secs()
+                    )),
+                }
             }
             Err(e) => Err(e),
         };
         match connected {
             Ok(_) => {
                 info!("[{}] Connected", device.friendly_name);
-                match handle_connection(&device, &receiver, &state_tx, &mut cmd_rx, &mut local).await {
-                    Ok(_) => {
-                        // Orderly shutdown
-                        return;
-                    }
-                    Err(crate::types::DeviceCommand::UpdateAddress { address, port }) => {
+                // A fresh connection starts without knowledge of the device's sessions.
+                local.reset_sessions();
+                let started = Instant::now();
+                let retry = pending.take().filter(|p| p.is_fresh());
+                let exit = handle_connection(
+                    &device, &receiver, &state_tx, &mut cmd_rx, &mut local, retry,
+                )
+                .await;
+                // Close our side so the library's reader task stops using the old socket.
+                receiver.disconnect().await;
+                if started.elapsed() >= STABLE_CONNECTION {
+                    fast_reconnect = true;
+                }
+                match exit {
+                    ConnectionExit::Shutdown => return,
+                    ConnectionExit::AddressChanged { address, port } => {
                         info!(
                             "[{}] IP address updated to {}:{}, reconnecting…",
                             device.friendly_name, address, port
@@ -72,8 +131,21 @@ async fn run_device_loop(
                         device.port = port;
                         continue;
                     }
-                    Err(e) => {
-                        error!("[{}] Connection error: {}", device.friendly_name, e);
+                    ConnectionExit::Lost { retry } => {
+                        warn!("[{}] Connection to device lost", device.friendly_name);
+                        if let Some(ref r) = retry {
+                            info!(
+                                "[{}] Will retry {} after reconnecting",
+                                device.friendly_name, r.cmd
+                            );
+                        }
+                        pending = retry;
+                        if fast_reconnect {
+                            // Reconnect right away once, so an interrupted command
+                            // (e.g. starting music) goes through without a long gap.
+                            fast_reconnect = false;
+                            continue;
+                        }
                     }
                 }
             }
@@ -104,8 +176,9 @@ async fn run_device_loop(
             reconnect_delay.as_secs()
         );
 
-        // While waiting, still react to address updates so a newly discovered IP
-        // is used right away. Other commands can't be executed while offline.
+        // While waiting, still react to commands: a newly discovered IP is used right
+        // away, and any other command is kept and triggers an immediate reconnect so
+        // it can run as soon as the device answers.
         let sleep = tokio::time::sleep(reconnect_delay);
         tokio::pin!(sleep);
         loop {
@@ -119,7 +192,9 @@ async fn run_device_loop(
                         break;
                     }
                     Some(other) => {
-                        warn!("[{}] Device offline; ignoring command {}", device.friendly_name, other);
+                        info!("[{}] Device offline; will run {} once reconnected", device.friendly_name, other);
+                        pending = Some(PendingCommand::new(other));
+                        break;
                     }
                     None => return, // bridge shut down
                 },
@@ -128,8 +203,35 @@ async fn run_device_loop(
     }
 }
 
-/// A specialized error type or result to bubble up address updates.
-type ConnectionResult = Result<(), DeviceCommand>;
+/// Run a command; if it failed because the connection is gone, hand it back so it can
+/// be retried after reconnecting.
+async fn run_command(
+    device: &DiscoveredDevice,
+    receiver: &Receiver,
+    cmd: PendingCommand,
+    local: &mut LocalState,
+) -> Result<(), PendingCommand> {
+    match execute_command(receiver, &device.friendly_name, &cmd.cmd, local).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if connection_alive(receiver).await {
+                warn!("[{}] Command {:?} failed: {}", device.friendly_name, cmd.cmd, e);
+                Ok(())
+            } else {
+                warn!(
+                    "[{}] Command {} failed because the connection dropped: {}",
+                    device.friendly_name, cmd.cmd, e
+                );
+                Err(cmd)
+            }
+        }
+    }
+}
+
+/// Whether the device still answers on this connection.
+async fn connection_alive(receiver: &Receiver) -> bool {
+    receiver.is_connected().await && receiver.status().await.is_ok()
+}
 
 async fn handle_connection(
     device: &DiscoveredDevice,
@@ -137,7 +239,8 @@ async fn handle_connection(
     state_tx: &Sender<StateUpdate>,
     cmd_rx: &mut MpscReceiver<DeviceCommand>,
     local: &mut LocalState,
-) -> ConnectionResult {
+    retry: Option<PendingCommand>,
+) -> ConnectionExit {
     // Initial status fetch
     if let Ok(status) = receiver.status().await {
         let (changed, should_fetch_media) = apply_receiver_status(status, local, receiver);
@@ -152,28 +255,65 @@ async fn handle_connection(
         }
     }
 
+    // Replay a command that was cut off by the previous connection drop. It is
+    // retried only once: if it fails again it is dropped.
+    if let Some(cmd) = retry {
+        info!("[{}] Retrying {} after reconnect", device.friendly_name, cmd.cmd);
+        if run_command(device, receiver, cmd, local).await.is_err() {
+            return ConnectionExit::Lost { retry: None };
+        }
+    }
+
+    let mut last_seen = Instant::now();
+    let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
+    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let platform = App::receiver();
+
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(DeviceCommand::UpdateAddress { address, port }) => {
-                        // Return this as an "error" to trigger a reconnect in the outer loop
-                        return Err(DeviceCommand::UpdateAddress { address, port });
+                        return ConnectionExit::AddressChanged { address, port };
                     }
                     Some(cmd) => {
-                        if let Err(e) = execute_command(receiver, &device.friendly_name, &cmd, local).await {
-                            warn!("[{}] Command {:?} failed: {}", device.friendly_name, cmd, e);
+                        if let Err(retry) = run_command(device, receiver, PendingCommand::new(cmd), local).await {
+                            return ConnectionExit::Lost { retry: Some(retry) };
                         }
+                        // Messages arriving while the command ran are not seen by the
+                        // listener below; the command itself proved the link is alive.
+                        last_seen = Instant::now();
                     }
                     None => {
                         // Command channel closed, shut down this device task
-                        return Ok(());
+                        return ConnectionExit::Shutdown;
                     }
+                }
+            }
+            _ = watchdog.tick() => {
+                // cast_sender drops the connection internally on a read error (e.g.
+                // "connection reset by peer") without waking `receive()`, so check
+                // explicitly. A silent (half-open) link is caught by the ping timeout.
+                if !receiver.is_connected().await {
+                    return ConnectionExit::Lost { retry: None };
+                }
+                if last_seen.elapsed() > SILENCE_LIMIT {
+                    warn!(
+                        "[{}] No message from device for {} s",
+                        device.friendly_name,
+                        last_seen.elapsed().as_secs()
+                    );
+                    return ConnectionExit::Lost { retry: None };
+                }
+                if let Err(e) = receiver.send(&platform, Heartbeat::Ping).await {
+                    debug!("[{}] Heartbeat ping failed: {}", device.friendly_name, e);
+                    return ConnectionExit::Lost { retry: None };
                 }
             }
             resp = receiver.receive() => {
                 match resp {
                     Ok(Response { payload, .. }) => {
+                        last_seen = Instant::now();
                         let changed = match payload {
                             Payload::Receiver(ReceiverPayload::ReceiverStatus(status)) => {
                                 debug!("[{}] Receiver status received", device.friendly_name);
@@ -204,8 +344,7 @@ async fn handle_connection(
                         }
                     }
                     Err(_e) => {
-                        // Return this as an "error" to trigger a reconnect in the outer loop
-                        return Err(DeviceCommand::Stop);
+                        return ConnectionExit::Lost { retry: None };
                     }
                 }
             }
@@ -302,6 +441,20 @@ struct LocalState {
     player_state: Option<PlayerStateLocal>,
     current_time: Option<f32>,
     duration: Option<f32>,
+}
+
+impl LocalState {
+    /// Forget app/media sessions (they belong to the previous connection's virtual
+    /// channels). Volume is kept and refreshed by the first status message.
+    fn reset_sessions(&mut self) {
+        self.app = None;
+        self.active_app_session_id = None;
+        self.media_controller = None;
+        self.media_session_id = None;
+        self.player_state = None;
+        self.current_time = None;
+        self.duration = None;
+    }
 }
 
 fn apply_receiver_status(
