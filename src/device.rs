@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cast_sender::namespace::media::{
@@ -9,7 +11,8 @@ use cast_sender::namespace::heartbeat::Heartbeat;
 use cast_sender::namespace::receiver::Receiver as ReceiverPayload;
 use cast_sender::{App, AppId, MediaController, Payload, Receiver, Response};
 use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender, channel};
-use tracing::{debug, info, warn};
+use tokio::sync::Mutex;
+use tracing::{debug, error, info, warn};
 
 use crate::types::{DeviceCommand, DeviceState, DiscoveredDevice, PlayerStateLocal, StateUpdate};
 
@@ -19,20 +22,95 @@ pub type CommandSender = Sender<DeviceCommand>;
 /// Spin up a background task that connects to the Chromecast device, polls for
 /// state changes, and forwards them through `state_tx`. Commands are accepted via
 /// the returned [`CommandSender`].
+///
+/// The device loop is supervised: if it panics, an offline state is published and
+/// the loop is restarted (after [`RESTART_BACKOFF`]) with the same command channel,
+/// so the returned sender keeps working. A normal exit (channel closed) ends it.
 pub fn spawn_device_thread(
     device: DiscoveredDevice,
     state_tx: Sender<StateUpdate>,
     reconnect_delay: Duration,
 ) -> CommandSender {
     let (cmd_tx, cmd_rx) = channel(100);
-    let device_clone = device.clone();
+    // The receiver lives outside the supervised task so it survives a panic; the
+    // running loop holds the lock, which is released when its task unwinds.
+    let cmd_rx = Arc::new(Mutex::new(cmd_rx));
+    let name = device.friendly_name.clone();
+    let offline_tx = state_tx.clone();
+    let offline_device = device.clone();
 
-    tokio::spawn(async move {
-        run_device_loop(device_clone, state_tx, cmd_rx, reconnect_delay).await;
-    });
+    tokio::spawn(supervise(
+        name,
+        move || {
+            let device = device.clone();
+            let state_tx = state_tx.clone();
+            let cmd_rx = cmd_rx.clone();
+            async move {
+                let mut cmd_rx = cmd_rx.lock().await;
+                run_device_loop(device, state_tx, &mut cmd_rx, reconnect_delay).await;
+            }
+        },
+        move || {
+            let offline = build_state_update(&offline_device, &LocalState::default(), false);
+            match offline_tx.try_send(offline) {
+                Ok(()) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+                Err(e) => {
+                    warn!(
+                        "[{}] Failed to send offline state (channel full): {}",
+                        offline_device.friendly_name, e
+                    );
+                    true
+                }
+            }
+        },
+        RESTART_BACKOFF,
+    ));
 
     cmd_tx
 }
+
+/// Run the future produced by `make` in its own task. If it panics, call `on_panic`
+/// (which returns whether to keep going), wait `backoff` and start a new one. Returns
+/// when a run ends normally, is cancelled, or `on_panic` returns false.
+async fn supervise<F, Fut, P>(name: String, mut make: F, mut on_panic: P, backoff: Duration)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+    P: FnMut() -> bool,
+{
+    loop {
+        match tokio::spawn(make()).await {
+            Ok(()) => return,
+            Err(e) if e.is_panic() => {
+                error!(
+                    "[{}] Device task panicked; restarting in {} ms",
+                    name,
+                    backoff.as_millis()
+                );
+                if !on_panic() {
+                    return;
+                }
+                tokio::time::sleep(backoff).await;
+            }
+            Err(e) => {
+                warn!("[{}] Device task ended unexpectedly: {}", name, e);
+                return;
+            }
+        }
+    }
+}
+
+/// Pause before restarting a device task that panicked.
+const RESTART_BACKOFF: Duration = Duration::from_secs(2);
+/// Upper bound for a plain write to the device (disconnect, heartbeat). cast_sender
+/// has no write timeout, so a full send buffer on a dead link would block forever.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for a request/response exchange (cast_sender waits 10 s for the
+/// reply, but not for the write before it).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound for resolving a device host name.
+const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a connection attempt (TCP + TLS + first ping/pong) may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -77,7 +155,7 @@ enum ConnectionExit {
 async fn run_device_loop(
     mut device: DiscoveredDevice,
     state_tx: Sender<StateUpdate>,
-    mut cmd_rx: MpscReceiver<DeviceCommand>,
+    cmd_rx: &mut MpscReceiver<DeviceCommand>,
     reconnect_delay: Duration,
 ) {
     let mut local = LocalState::default();
@@ -115,11 +193,13 @@ async fn run_device_loop(
                 let started = Instant::now();
                 let retry = pending.take().filter(|p| p.is_fresh());
                 let exit = handle_connection(
-                    &device, &receiver, &state_tx, &mut cmd_rx, &mut local, retry,
+                    &device, &receiver, &state_tx, cmd_rx, &mut local, retry,
                 )
                 .await;
                 // Close our side so the library's reader task stops using the old socket.
-                receiver.disconnect().await;
+                if tokio::time::timeout(SEND_TIMEOUT, receiver.disconnect()).await.is_err() {
+                    warn!("[{}] Disconnect timed out", device.friendly_name);
+                }
                 if started.elapsed() >= STABLE_CONNECTION {
                     fast_reconnect = true;
                 }
@@ -248,26 +328,40 @@ async fn wait_for_disconnect(receiver: &Receiver) {
 ///
 /// The cast protocol requires a CONNECT to an app's transport before any message is
 /// sent to it; some devices reset the whole TCP connection otherwise.
-async fn fetch_media_status(receiver: &Receiver, app: &App, local: &mut LocalState) {
-    if let Err(e) = receiver.send(app, Connection::Connect).await {
-        debug!("Connecting to app transport {} failed: {}", app.transport_id, e);
-        return;
-    }
-    if let Ok(response) = receiver
-        .send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default()))
-        .await
-    {
-        if let Payload::Media(MediaPayload::MediaStatus(status)) = response.payload {
-            if let Some(entry) = status.status.first() {
-                apply_media_status(entry, local);
-            }
+///
+/// Returns `false` only when a step timed out, which means the link is stuck and the
+/// connection should be treated as lost; other errors are logged and ignored.
+async fn fetch_media_status(receiver: &Receiver, app: &App, local: &mut LocalState) -> bool {
+    match tokio::time::timeout(SEND_TIMEOUT, receiver.send(app, Connection::Connect)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            debug!("Connecting to app transport {} failed: {}", app.transport_id, e);
+            return true;
         }
+        Err(_) => return false,
+    }
+    let request = receiver.send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default()));
+    match tokio::time::timeout(REQUEST_TIMEOUT, request).await {
+        Ok(Ok(response)) => {
+            if let Payload::Media(MediaPayload::MediaStatus(status)) = response.payload {
+                if let Some(entry) = status.status.first() {
+                    apply_media_status(entry, local);
+                }
+            }
+            true
+        }
+        Ok(Err(_)) => true,
+        Err(_) => false,
     }
 }
 
 /// Whether the device still answers on this connection.
 async fn connection_alive(receiver: &Receiver) -> bool {
-    receiver.is_connected().await && receiver.status().await.is_ok()
+    receiver.is_connected().await
+        && matches!(
+            tokio::time::timeout(REQUEST_TIMEOUT, receiver.status()).await,
+            Ok(Ok(_))
+        )
 }
 
 async fn handle_connection(
@@ -279,11 +373,20 @@ async fn handle_connection(
     retry: Option<PendingCommand>,
 ) -> ConnectionExit {
     // Initial status fetch
-    if let Ok(status) = receiver.status().await {
+    let initial = match tokio::time::timeout(REQUEST_TIMEOUT, receiver.status()).await {
+        Ok(res) => res.ok(),
+        Err(_) => {
+            warn!("[{}] Initial status request timed out", device.friendly_name);
+            return ConnectionExit::Lost { retry };
+        }
+    };
+    if let Some(status) = initial {
         let (changed, should_fetch_media) = apply_receiver_status(status, local, receiver);
         if should_fetch_media {
             if let Some(app) = local.app.clone() {
-                fetch_media_status(receiver, &app, local).await;
+                if !fetch_media_status(receiver, &app, local).await {
+                    return ConnectionExit::Lost { retry };
+                }
             }
         }
         if changed {
@@ -342,9 +445,16 @@ async fn handle_connection(
                     );
                     return ConnectionExit::Lost { retry: None };
                 }
-                if let Err(e) = receiver.send(&platform, Heartbeat::Ping).await {
-                    debug!("[{}] Heartbeat ping failed: {}", device.friendly_name, e);
-                    return ConnectionExit::Lost { retry: None };
+                match tokio::time::timeout(SEND_TIMEOUT, receiver.send(&platform, Heartbeat::Ping)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        debug!("[{}] Heartbeat ping failed: {}", device.friendly_name, e);
+                        return ConnectionExit::Lost { retry: None };
+                    }
+                    Err(_) => {
+                        warn!("[{}] Heartbeat ping timed out", device.friendly_name);
+                        return ConnectionExit::Lost { retry: None };
+                    }
                 }
             }
             resp = receiver.receive() => {
@@ -357,7 +467,9 @@ async fn handle_connection(
                                 let (changed, should_fetch_media) = apply_receiver_status(status.status, local, receiver);
                                 if should_fetch_media {
                                     if let Some(app) = local.app.clone() {
-                                        fetch_media_status(receiver, &app, local).await;
+                                        if !fetch_media_status(receiver, &app, local).await {
+                                            return ConnectionExit::Lost { retry: None };
+                                        }
                                     }
                                 }
                                 changed
@@ -397,8 +509,9 @@ pub async fn resolve_address(host: &str) -> anyhow::Result<String> {
         return Ok(host.to_string());
     }
     let addrs: Vec<std::net::SocketAddr> =
-        tokio::net::lookup_host((host, crate::config::CAST_PORT))
+        tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, crate::config::CAST_PORT)))
             .await
+            .map_err(|_| anyhow::anyhow!("resolving '{}' timed out", host))?
             .map_err(|e| anyhow::anyhow!("cannot resolve '{}': {}", host, e))?
             .collect();
     addrs
@@ -427,7 +540,9 @@ async fn ensure_media_session(
     if let Some(id) = local.media_session_id {
         return Ok(id);
     }
-    fetch_media_status(receiver, app, local).await;
+    if !fetch_media_status(receiver, app, local).await {
+        anyhow::bail!("media status request timed out");
+    }
     local
         .media_session_id
         .ok_or_else(|| anyhow::anyhow!("no active media session"))
@@ -682,4 +797,98 @@ async fn execute_command(
         DeviceCommand::UpdateAddress { .. } => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn supervise_restarts_after_panic() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let panics = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        let p = panics.clone();
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise(
+                "test".into(),
+                move || {
+                    let r = r.clone();
+                    async move {
+                        if r.fetch_add(1, Ordering::SeqCst) < 2 {
+                            panic!("boom");
+                        }
+                    }
+                },
+                move || {
+                    p.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+                Duration::from_millis(10),
+            ),
+        )
+        .await;
+        assert!(done.is_ok(), "supervisor should end after a normal exit");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert_eq!(panics.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn supervise_stops_when_on_panic_declines() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        supervise(
+            "test".into(),
+            move || {
+                let r = r.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    panic!("boom");
+                }
+            },
+            || false,
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// The pattern used by `spawn_device_thread`: a command queued before a panic
+    /// is still delivered to the restarted loop.
+    #[tokio::test]
+    async fn command_receiver_survives_panic() {
+        let (tx, rx) = channel::<u32>(4);
+        let rx = Arc::new(Mutex::new(rx));
+        let got = Arc::new(AtomicUsize::new(0));
+        let g = got.clone();
+        tx.send(1).await.unwrap();
+        tx.send(2).await.unwrap();
+        drop(tx);
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise(
+                "test".into(),
+                move || {
+                    let rx = rx.clone();
+                    let g = g.clone();
+                    async move {
+                        let mut rx = rx.lock().await;
+                        while let Some(v) = rx.recv().await {
+                            g.fetch_add(1, Ordering::SeqCst);
+                            if v == 1 {
+                                panic!("boom");
+                            }
+                        }
+                    }
+                },
+                || true,
+                Duration::from_millis(10),
+            ),
+        )
+        .await;
+        assert!(done.is_ok());
+        assert_eq!(got.load(Ordering::SeqCst), 2);
+    }
 }
