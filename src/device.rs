@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cast_sender::namespace::media::{
-    GetStatusRequestData, Media as MediaPayload, MediaInformationBuilder,
-    MusicTrackMediaMetadataBuilder, PlayerState, RequestData, StreamType,
+    GetStatusRequestData, IdleReason, Media as MediaPayload, MediaInformation,
+    MediaInformationBuilder, MediaStatus, MusicTrackMediaMetadataBuilder, PlayerState,
+    RequestData, StreamType,
 };
 use cast_sender::namespace::connection::Connection;
 use cast_sender::namespace::heartbeat::Heartbeat;
@@ -125,6 +126,10 @@ const PENDING_TTL: Duration = Duration::from_secs(60);
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 /// How often a running command checks whether the connection was dropped under it.
 const LINK_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a LOAD may take to result in playback before it counts as failed.
+const PLAYBACK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the media status is polled while waiting for playback.
+const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A command waiting to be (re)sent once the device is reachable again.
 struct PendingCommand {
@@ -355,6 +360,13 @@ async fn fetch_media_status(receiver: &Receiver, app: &App, local: &mut LocalSta
     }
 }
 
+/// Publish the current state (lossy: dropped if the channel is full).
+fn publish_state(device: &DiscoveredDevice, local: &LocalState, state_tx: &Sender<StateUpdate>) {
+    if state_tx.try_send(build_state_update(device, local, true)).is_err() {
+        warn!("[{}] State update dropped (channel full)", device.friendly_name);
+    }
+}
+
 /// Whether the device still answers on this connection.
 async fn connection_alive(receiver: &Receiver) -> bool {
     receiver.is_connected().await
@@ -402,6 +414,7 @@ async fn handle_connection(
         if run_command(device, receiver, cmd, local).await.is_err() {
             return ConnectionExit::Lost { retry: None };
         }
+        publish_state(device, local, state_tx);
     }
 
     let mut last_seen = Instant::now();
@@ -423,6 +436,9 @@ async fn handle_connection(
                         // Messages arriving while the command ran are not seen by the
                         // listener below; the command itself proved the link is alive.
                         last_seen = Instant::now();
+                        // The command may have learned new state (e.g. a launched app
+                        // or confirmed playback) that no listener message will report.
+                        publish_state(device, local, state_tx);
                     }
                     None => {
                         // Command channel closed, shut down this device task
@@ -739,64 +755,206 @@ async fn execute_command(
             title,
             content_type,
         } => {
-            // Always launch/ensure the Default Media Receiver is active for Load
-            info!(
-                "[{}] Ensuring Default Media Receiver is active for load…",
-                friendly_name
-            );
-            let running = local
-                .app
-                .clone()
-                .filter(|a| a.app_id == AppId::DefaultMediaReceiver);
-            let app = match running {
-                Some(app) => {
-                    debug!("[{}] Default Media Receiver already running", friendly_name);
-                    // Harmless if already connected; required if it is not.
-                    receiver.send(&app, Connection::Connect).await?;
-                    app
-                }
-                None => receiver.launch_app(AppId::DefaultMediaReceiver).await?,
-            };
-            
-            // Update local state immediately so subsequent play/pause can use this app
-            local.app = Some(app.clone());
-            local.active_app_session_id = Some(app.session_id.clone());
-
-            let controller = MediaController::new(app, receiver.clone())?;
-            // Store it so we keep the session ID sync if possible
-            local.media_controller = Some(controller.clone());
-
-            let mut metadata_builder = MusicTrackMediaMetadataBuilder::default();
-            metadata_builder.title(title.as_deref().unwrap_or("mqttcasters stream"));
-            // Add a placeholder artist if it's music metadata
-            metadata_builder.artist("mqttcasters");
-            let metadata = metadata_builder.build().unwrap();
-
-            let media_info = MediaInformationBuilder::default()
-                .content_id(url.clone())
-                .content_type(content_type.as_deref().unwrap_or("audio/mpeg"))
-                .stream_type(StreamType::Live)
-                .metadata(metadata)
-                .build()
-                .unwrap();
-
-            info!(
-                "[{}] Loading media: {} (title: {:?})",
-                friendly_name, url, title
-            );
-
-            if let Err(e) = controller.load(media_info).await {
-                if is_unanswered(&e) {
-                    debug!("[{}] Load request sent, but response was handled by the listener loop.", friendly_name);
-                } else {
-                    warn!("[{}] Load failed: {}", friendly_name, e);
-                    return Err(e.into());
-                }
-            }
-            }
+            load_media(
+                receiver,
+                friendly_name,
+                url,
+                title.as_deref(),
+                content_type.as_deref(),
+                local,
+            )
+            .await?;
+        }
         DeviceCommand::UpdateAddress { .. } => {}
     }
     Ok(())
+}
+
+/// Build the LOAD payload for a music stream.
+fn build_media_info(
+    url: &str,
+    title: Option<&str>,
+    content_type: Option<&str>,
+) -> anyhow::Result<MediaInformation> {
+    let metadata = MusicTrackMediaMetadataBuilder::default()
+        .title(title.unwrap_or("mqttcasters stream"))
+        // Placeholder artist so receivers show the stream as music.
+        .artist("mqttcasters")
+        .build()?;
+    Ok(MediaInformationBuilder::default()
+        .content_id(url)
+        .content_type(content_type.unwrap_or("audio/mpeg"))
+        .stream_type(StreamType::Live)
+        .metadata(metadata)
+        .build()?)
+}
+
+/// Load a stream on the Default Media Receiver and make sure it actually plays.
+///
+/// The cached app can be stale (status messages are missed while the listener is not
+/// waiting, and the device closes idle apps), and a launch can time out after a long
+/// idle period. So a failed attempt is repeated once with a freshly launched receiver.
+async fn load_media(
+    receiver: &Receiver,
+    friendly_name: &str,
+    url: &str,
+    title: Option<&str>,
+    content_type: Option<&str>,
+    local: &mut LocalState,
+) -> anyhow::Result<()> {
+    let media_info = build_media_info(url, title, content_type)?;
+    info!("[{}] Loading media: {} (title: {:?})", friendly_name, url, title);
+
+    let Err(e) = try_load(receiver, friendly_name, &media_info, local, false).await else {
+        return Ok(());
+    };
+    if !receiver.is_connected().await {
+        // Leave it to run_command to reconnect and retry the whole command.
+        return Err(e);
+    }
+    warn!(
+        "[{}] Load of {} failed ({}); relaunching Default Media Receiver and retrying",
+        friendly_name, url, e
+    );
+    try_load(receiver, friendly_name, &media_info, local, true)
+        .await
+        .map_err(|e| anyhow::anyhow!("load of {} failed after relaunching the receiver: {}", url, e))
+}
+
+/// One attempt: get a Default Media Receiver session, send LOAD, confirm playback.
+async fn try_load(
+    receiver: &Receiver,
+    friendly_name: &str,
+    media_info: &MediaInformation,
+    local: &mut LocalState,
+    force_launch: bool,
+) -> anyhow::Result<()> {
+    let app = ensure_media_receiver(receiver, friendly_name, local, force_launch).await?;
+    let controller = MediaController::new(app.clone(), receiver.clone())?;
+    local.media_controller = Some(controller.clone());
+
+    if let Err(e) = controller.load(media_info.clone()).await {
+        if is_unanswered(&e) {
+            // The reply may only have been missed; playback is checked below.
+            debug!("[{}] Load request sent; no direct reply", friendly_name);
+        } else {
+            return Err(anyhow::anyhow!("load rejected: {}", e));
+        }
+    }
+
+    wait_for_playback(receiver, &app, &media_info.content_id, local).await?;
+    info!(
+        "[{}] Playback of {} confirmed ({:?})",
+        friendly_name, media_info.content_id, local.player_state
+    );
+    Ok(())
+}
+
+/// Return a connected Default Media Receiver session.
+///
+/// Unless `force_launch` is set, a running receiver is reused, but only if a fresh
+/// receiver status (not the possibly stale cache) shows it.
+async fn ensure_media_receiver(
+    receiver: &Receiver,
+    friendly_name: &str,
+    local: &mut LocalState,
+    force_launch: bool,
+) -> anyhow::Result<App> {
+    if !force_launch {
+        match receiver.status().await {
+            Ok(status) => {
+                apply_receiver_status(status, local, receiver);
+                let running = local
+                    .app
+                    .clone()
+                    .filter(|a| a.app_id == AppId::DefaultMediaReceiver);
+                if let Some(app) = running {
+                    debug!("[{}] Default Media Receiver already running", friendly_name);
+                    // Harmless if already connected; required if it is not.
+                    receiver.send(&app, Connection::Connect).await?;
+                    return Ok(app);
+                }
+            }
+            Err(e) => debug!(
+                "[{}] Receiver status unavailable ({}); launching Default Media Receiver",
+                friendly_name, e
+            ),
+        }
+    }
+
+    info!("[{}] Launching Default Media Receiver…", friendly_name);
+    let app = receiver
+        .launch_app(AppId::DefaultMediaReceiver)
+        .await
+        .map_err(|e| anyhow::anyhow!("launching Default Media Receiver failed: {}", e))?;
+    if local.active_app_session_id.as_ref() != Some(&app.session_id) {
+        // A new session: the previous media state belongs to the old one.
+        local.media_session_id = None;
+        local.player_state = None;
+        local.current_time = None;
+        local.duration = None;
+    }
+    local.app = Some(app.clone());
+    local.active_app_session_id = Some(app.session_id.clone());
+    Ok(app)
+}
+
+/// Poll the media status until the loaded stream plays (or buffers), applying each
+/// status to `local`.
+async fn wait_for_playback(
+    receiver: &Receiver,
+    app: &App,
+    content_id: &str,
+    local: &mut LocalState,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + PLAYBACK_CONFIRM_TIMEOUT;
+    let mut last_state = None;
+    loop {
+        match query_media_status(receiver, app).await {
+            Ok(Some(status)) => {
+                apply_media_status(&status, local);
+                // A status without media info is accepted; one for other content is not.
+                let ours = status
+                    .media
+                    .as_ref()
+                    .is_none_or(|m| m.content_id == content_id);
+                if ours {
+                    match status.player_state {
+                        PlayerState::Playing | PlayerState::Buffering => return Ok(()),
+                        PlayerState::Idle if matches!(status.idle_reason, Some(IdleReason::Error)) => {
+                            anyhow::bail!("receiver reported a playback error");
+                        }
+                        _ => {}
+                    }
+                }
+                last_state = Some(status.player_state);
+            }
+            Ok(None) => last_state = None,
+            Err(e) => debug!("Media status request failed: {}", e),
+        }
+        if Instant::now() + PLAYBACK_POLL_INTERVAL > deadline {
+            anyhow::bail!(
+                "playback did not start within {} s (last player state: {:?})",
+                PLAYBACK_CONFIRM_TIMEOUT.as_secs(),
+                last_state
+            );
+        }
+        tokio::time::sleep(PLAYBACK_POLL_INTERVAL).await;
+    }
+}
+
+/// Ask an app for its current media status; `None` if it has no media session.
+async fn query_media_status(
+    receiver: &Receiver,
+    app: &App,
+) -> Result<Option<MediaStatus>, cast_sender::Error> {
+    let response = receiver
+        .send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default()))
+        .await?;
+    match response.payload {
+        Payload::Media(MediaPayload::MediaStatus(status)) => Ok(status.status.into_iter().next()),
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]
