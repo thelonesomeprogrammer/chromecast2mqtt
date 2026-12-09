@@ -75,6 +75,28 @@ Publish a JSON object with a `"command"` field:
 | `{"command":"stop"}` | Stop playback |
 | `{"command":"set_volume","value":70}` | Set volume to 70 % |
 | `{"command":"set_muted","muted":true}` | Mute / unmute |
+| `{"command":"load","url":"http://…/song.mp3","title":"Song","content_type":"audio/mpeg"}` | Play a media URL |
+
+Publish commands with **QoS 1** and **without the retain flag**. Retained
+messages on `…/set` are ignored (with a warning): they would otherwise be
+replayed on every reconnect and, for example, restart the music each time.
+
+#### Delivery while the bridge is offline, and the `timestamp` field
+
+The bridge uses a persistent MQTT session (`MQTT_CLEAN_SESSION=false`) with a
+stable client ID, so the broker queues QoS 1 commands while the bridge is
+disconnected (broker blip, bridge restart) and delivers them on reconnect.
+A scheduled `load` is therefore not lost — but after a long outage it could
+arrive hours late. To guard against that, schedulers should add a
+`"timestamp"` field (unix time, in seconds or milliseconds) to every command:
+
+```json
+{"command":"load","url":"http://nas.lan/wakeup.mp3","timestamp":1765267200}
+```
+
+Commands whose timestamp is older than `COMMAND_MAX_AGE` seconds (default 60)
+are dropped with a warning. Commands without a timestamp are always executed,
+so existing clients keep working; the bridge cannot tell how old those are.
 
 ---
 
@@ -90,6 +112,8 @@ All configuration is through environment variables:
 | `DISCOVERY_BACKEND` | `mdns-sd`                   | `mdns-sd`, `zeroconf`, or `none` (static only) |
 | `CAST_DEVICES`      | *(empty)*                   | Static devices: `Name=host,Name2=host2`       |
 | `RECONNECT_DELAY`   | `15`                        | Seconds between reconnection attempts         |
+| `MQTT_CLEAN_SESSION`| `false`                     | `true` disables the persistent MQTT session (commands sent while the bridge is offline are then lost) |
+| `COMMAND_MAX_AGE`   | `60`                        | Drop commands whose `timestamp` is older than this many seconds (`0` = never) |
 | `RUST_LOG`          | `info`                      | Log level (`trace`, `debug`, `info`, `warn`)  |
 
 ---

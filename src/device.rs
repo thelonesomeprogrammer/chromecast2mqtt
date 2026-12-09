@@ -1,15 +1,20 @@
+use std::collections::VecDeque;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cast_sender::namespace::media::{
-    GetStatusRequestData, Media as MediaPayload, MediaInformationBuilder,
-    MusicTrackMediaMetadataBuilder, PlayerState, RequestData, StreamType,
+    GetStatusRequestData, IdleReason, Media as MediaPayload, MediaInformation,
+    MediaInformationBuilder, MediaStatus, MusicTrackMediaMetadataBuilder, PlayerState,
+    RequestData, StreamType,
 };
 use cast_sender::namespace::connection::Connection;
 use cast_sender::namespace::heartbeat::Heartbeat;
 use cast_sender::namespace::receiver::Receiver as ReceiverPayload;
 use cast_sender::{App, AppId, MediaController, Payload, Receiver, Response};
 use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender, channel};
-use tracing::{debug, info, warn};
+use tokio::sync::Mutex;
+use tracing::{debug, error, info, warn};
 
 use crate::types::{DeviceCommand, DeviceState, DiscoveredDevice, PlayerStateLocal, StateUpdate};
 
@@ -19,20 +24,98 @@ pub type CommandSender = Sender<DeviceCommand>;
 /// Spin up a background task that connects to the Chromecast device, polls for
 /// state changes, and forwards them through `state_tx`. Commands are accepted via
 /// the returned [`CommandSender`].
+///
+/// The device loop is supervised: if it panics, an offline state is published and
+/// the loop is restarted (after [`RESTART_BACKOFF`]) with the same command channel,
+/// so the returned sender keeps working. A normal exit (channel closed) ends it.
 pub fn spawn_device_thread(
     device: DiscoveredDevice,
     state_tx: Sender<StateUpdate>,
     reconnect_delay: Duration,
 ) -> CommandSender {
     let (cmd_tx, cmd_rx) = channel(100);
-    let device_clone = device.clone();
+    // The receiver lives outside the supervised task so it survives a panic; the
+    // running loop holds the lock, which is released when its task unwinds.
+    let cmd_rx = Arc::new(Mutex::new(cmd_rx));
+    let name = device.friendly_name.clone();
+    let offline_tx = state_tx.clone();
+    let offline_device = device.clone();
 
-    tokio::spawn(async move {
-        run_device_loop(device_clone, state_tx, cmd_rx, reconnect_delay).await;
-    });
+    tokio::spawn(supervise(
+        name,
+        move || {
+            let device = device.clone();
+            let state_tx = state_tx.clone();
+            let cmd_rx = cmd_rx.clone();
+            async move {
+                let mut cmd_rx = cmd_rx.lock().await;
+                run_device_loop(device, state_tx, &mut cmd_rx, reconnect_delay).await;
+            }
+        },
+        move || {
+            let offline = build_state_update(&offline_device, &LocalState::default(), false);
+            match offline_tx.try_send(offline) {
+                Ok(()) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+                Err(e) => {
+                    warn!(
+                        "[{}] Failed to send offline state (channel full): {}",
+                        offline_device.friendly_name, e
+                    );
+                    true
+                }
+            }
+        },
+        RESTART_BACKOFF,
+    ));
 
     cmd_tx
 }
+
+/// Run the future produced by `make` in its own task. If it panics, call `on_panic`
+/// (which returns whether to keep going), wait `backoff` and start a new one. Returns
+/// when a run ends normally, is cancelled, or `on_panic` returns false.
+async fn supervise<F, Fut, P>(name: String, mut make: F, mut on_panic: P, backoff: Duration)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+    P: FnMut() -> bool,
+{
+    loop {
+        match tokio::spawn(make()).await {
+            Ok(()) => return,
+            Err(e) if e.is_panic() => {
+                error!(
+                    "[{}] Device task panicked; restarting in {} ms",
+                    name,
+                    backoff.as_millis()
+                );
+                if !on_panic() {
+                    return;
+                }
+                tokio::time::sleep(backoff).await;
+            }
+            Err(e) => {
+                warn!("[{}] Device task ended unexpectedly: {}", name, e);
+                return;
+            }
+        }
+    }
+}
+
+/// Pause before restarting a device task that panicked.
+const RESTART_BACKOFF: Duration = Duration::from_secs(2);
+/// Upper bound for a plain write to the device (disconnect, heartbeat). cast_sender
+/// has no write timeout, so a full send buffer on a dead link would block forever.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for a request/response exchange (cast_sender waits 10 s for the
+/// reply, but not for the write before it).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound for a whole command, so a write that never completes cannot block the
+/// device task. Generous: a Load may launch the receiver and retry once.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper bound for resolving a device host name.
+const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a connection attempt (TCP + TLS + first ping/pong) may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -47,21 +130,60 @@ const PENDING_TTL: Duration = Duration::from_secs(60);
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 /// How often a running command checks whether the connection was dropped under it.
 const LINK_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a LOAD may take to result in playback before it counts as failed.
+const PLAYBACK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the media status is polled while waiting for playback.
+const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// At most this many commands wait for the device to come back; when full, the
+/// oldest is dropped. Enough for e.g. "set volume, then load" sent while it boots.
+const MAX_PENDING: usize = 5;
+/// A command cut off by a dropped connection this many times is given up.
+const MAX_ATTEMPTS: u8 = 2;
 
 /// A command waiting to be (re)sent once the device is reachable again.
 struct PendingCommand {
     cmd: DeviceCommand,
     since: Instant,
+    /// How often the command was cut off by a dropped connection.
+    attempts: u8,
 }
 
 impl PendingCommand {
     fn new(cmd: DeviceCommand) -> Self {
-        Self { cmd, since: Instant::now() }
+        Self { cmd, since: Instant::now(), attempts: 0 }
     }
 
     fn is_fresh(&self) -> bool {
         self.since.elapsed() <= PENDING_TTL
     }
+}
+
+/// Commands waiting for the connection, oldest first.
+type PendingQueue = VecDeque<PendingCommand>;
+
+/// Queue a command received while the device is unreachable, dropping the oldest
+/// one if the queue is full.
+fn enqueue_pending(queue: &mut PendingQueue, cmd: PendingCommand, name: &str) {
+    if queue.len() >= MAX_PENDING
+        && let Some(dropped) = queue.pop_front()
+    {
+        warn!("[{}] Pending command queue full; dropping {}", name, dropped.cmd);
+    }
+    queue.push_back(cmd);
+}
+
+/// Put a command that was cut off by a dropped connection back at the front of the
+/// queue, unless it has been cut off too often already.
+fn requeue_interrupted(queue: &mut PendingQueue, mut cmd: PendingCommand, name: &str) {
+    cmd.attempts += 1;
+    if cmd.attempts >= MAX_ATTEMPTS {
+        warn!("[{}] Giving up on {} after {} interrupted attempts", name, cmd.cmd, cmd.attempts);
+        return;
+    }
+    info!("[{}] Will retry {} after reconnecting", name, cmd.cmd);
+    queue.push_front(cmd);
+    queue.truncate(MAX_PENDING);
 }
 
 /// Why [`handle_connection`] returned.
@@ -70,19 +192,26 @@ enum ConnectionExit {
     Shutdown,
     /// A new address was discovered; reconnect to it.
     AddressChanged { address: String, port: u16 },
-    /// The connection was lost; `retry` holds the command that was cut off, if any.
-    Lost { retry: Option<PendingCommand> },
+    /// The connection was lost; `retry` holds the commands still to run, oldest first.
+    Lost { retry: PendingQueue },
+}
+
+impl ConnectionExit {
+    /// The connection was lost with no commands left to run.
+    fn lost() -> Self {
+        ConnectionExit::Lost { retry: PendingQueue::new() }
+    }
 }
 
 async fn run_device_loop(
     mut device: DiscoveredDevice,
     state_tx: Sender<StateUpdate>,
-    mut cmd_rx: MpscReceiver<DeviceCommand>,
+    cmd_rx: &mut MpscReceiver<DeviceCommand>,
     reconnect_delay: Duration,
 ) {
     let mut local = LocalState::default();
-    // A command that should run as soon as the connection is back.
-    let mut pending: Option<PendingCommand> = None;
+    // Commands that should run as soon as the connection is back, oldest first.
+    let mut pending = PendingQueue::new();
     // Whether the next failure may reconnect at once instead of waiting.
     let mut fast_reconnect = true;
     loop {
@@ -113,13 +242,25 @@ async fn run_device_loop(
                 // A fresh connection starts without knowledge of the device's sessions.
                 local.reset_sessions();
                 let started = Instant::now();
-                let retry = pending.take().filter(|p| p.is_fresh());
+                let stale = pending.len();
+                pending.retain(|p| p.is_fresh());
+                if pending.len() < stale {
+                    info!(
+                        "[{}] Dropping {} pending command(s) older than {} s",
+                        device.friendly_name,
+                        stale - pending.len(),
+                        PENDING_TTL.as_secs()
+                    );
+                }
+                let retry = std::mem::take(&mut pending);
                 let exit = handle_connection(
-                    &device, &receiver, &state_tx, &mut cmd_rx, &mut local, retry,
+                    &device, &receiver, &state_tx, cmd_rx, &mut local, retry,
                 )
                 .await;
                 // Close our side so the library's reader task stops using the old socket.
-                receiver.disconnect().await;
+                if tokio::time::timeout(SEND_TIMEOUT, receiver.disconnect()).await.is_err() {
+                    warn!("[{}] Disconnect timed out", device.friendly_name);
+                }
                 if started.elapsed() >= STABLE_CONNECTION {
                     fast_reconnect = true;
                 }
@@ -136,10 +277,11 @@ async fn run_device_loop(
                     }
                     ConnectionExit::Lost { retry } => {
                         warn!("[{}] Connection to device lost", device.friendly_name);
-                        if let Some(ref r) = retry {
+                        if !retry.is_empty() {
                             info!(
-                                "[{}] Will retry {} after reconnecting",
-                                device.friendly_name, r.cmd
+                                "[{}] {} command(s) will run after reconnecting",
+                                device.friendly_name,
+                                retry.len()
                             );
                         }
                         pending = retry;
@@ -196,7 +338,7 @@ async fn run_device_loop(
                     }
                     Some(other) => {
                         info!("[{}] Device offline; will run {} once reconnected", device.friendly_name, other);
-                        pending = Some(PendingCommand::new(other));
+                        enqueue_pending(&mut pending, PendingCommand::new(other), &device.friendly_name);
                         break;
                     }
                     None => return, // bridge shut down
@@ -215,7 +357,9 @@ async fn run_command(
     local: &mut LocalState,
 ) -> Result<(), PendingCommand> {
     let result = tokio::select! {
-        r = execute_command(receiver, &device.friendly_name, &cmd.cmd, local) => r,
+        r = tokio::time::timeout(COMMAND_TIMEOUT, execute_command(receiver, &device.friendly_name, &cmd.cmd, local)) => {
+            r.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {} s", COMMAND_TIMEOUT.as_secs())))
+        }
         _ = wait_for_disconnect(receiver) => Err(anyhow::anyhow!("connection closed by device")),
     };
     match result {
@@ -248,26 +392,47 @@ async fn wait_for_disconnect(receiver: &Receiver) {
 ///
 /// The cast protocol requires a CONNECT to an app's transport before any message is
 /// sent to it; some devices reset the whole TCP connection otherwise.
-async fn fetch_media_status(receiver: &Receiver, app: &App, local: &mut LocalState) {
-    if let Err(e) = receiver.send(app, Connection::Connect).await {
-        debug!("Connecting to app transport {} failed: {}", app.transport_id, e);
-        return;
-    }
-    if let Ok(response) = receiver
-        .send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default()))
-        .await
-    {
-        if let Payload::Media(MediaPayload::MediaStatus(status)) = response.payload {
-            if let Some(entry) = status.status.first() {
-                apply_media_status(entry, local);
-            }
+///
+/// Returns `false` only when a step timed out, which means the link is stuck and the
+/// connection should be treated as lost; other errors are logged and ignored.
+async fn fetch_media_status(receiver: &Receiver, app: &App, local: &mut LocalState) -> bool {
+    match tokio::time::timeout(SEND_TIMEOUT, receiver.send(app, Connection::Connect)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            debug!("Connecting to app transport {} failed: {}", app.transport_id, e);
+            return true;
         }
+        Err(_) => return false,
+    }
+    let request = receiver.send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default()));
+    match tokio::time::timeout(REQUEST_TIMEOUT, request).await {
+        Ok(Ok(response)) => {
+            if let Payload::Media(MediaPayload::MediaStatus(status)) = response.payload {
+                if let Some(entry) = status.status.first() {
+                    apply_media_status(entry, local);
+                }
+            }
+            true
+        }
+        Ok(Err(_)) => true,
+        Err(_) => false,
+    }
+}
+
+/// Publish the current state (lossy: dropped if the channel is full).
+fn publish_state(device: &DiscoveredDevice, local: &LocalState, state_tx: &Sender<StateUpdate>) {
+    if state_tx.try_send(build_state_update(device, local, true)).is_err() {
+        warn!("[{}] State update dropped (channel full)", device.friendly_name);
     }
 }
 
 /// Whether the device still answers on this connection.
 async fn connection_alive(receiver: &Receiver) -> bool {
-    receiver.is_connected().await && receiver.status().await.is_ok()
+    receiver.is_connected().await
+        && matches!(
+            tokio::time::timeout(REQUEST_TIMEOUT, receiver.status()).await,
+            Ok(Ok(_))
+        )
 }
 
 async fn handle_connection(
@@ -276,14 +441,23 @@ async fn handle_connection(
     state_tx: &Sender<StateUpdate>,
     cmd_rx: &mut MpscReceiver<DeviceCommand>,
     local: &mut LocalState,
-    retry: Option<PendingCommand>,
+    mut retry: PendingQueue,
 ) -> ConnectionExit {
     // Initial status fetch
-    if let Ok(status) = receiver.status().await {
+    let initial = match tokio::time::timeout(REQUEST_TIMEOUT, receiver.status()).await {
+        Ok(res) => res.ok(),
+        Err(_) => {
+            warn!("[{}] Initial status request timed out", device.friendly_name);
+            return ConnectionExit::Lost { retry };
+        }
+    };
+    if let Some(status) = initial {
         let (changed, should_fetch_media) = apply_receiver_status(status, local, receiver);
         if should_fetch_media {
             if let Some(app) = local.app.clone() {
-                fetch_media_status(receiver, &app, local).await;
+                if !fetch_media_status(receiver, &app, local).await {
+                    return ConnectionExit::Lost { retry };
+                }
             }
         }
         if changed {
@@ -292,13 +466,16 @@ async fn handle_connection(
         }
     }
 
-    // Replay a command that was cut off by the previous connection drop. It is
-    // retried only once: if it fails again it is dropped.
-    if let Some(cmd) = retry {
-        info!("[{}] Retrying {} after reconnect", device.friendly_name, cmd.cmd);
-        if run_command(device, receiver, cmd, local).await.is_err() {
-            return ConnectionExit::Lost { retry: None };
+    // Run the commands that queued up while the device was unreachable (or were cut
+    // off by the previous drop), in order. A command interrupted again goes back to
+    // the front of the queue until it reaches MAX_ATTEMPTS.
+    while let Some(cmd) = retry.pop_front() {
+        info!("[{}] Running queued {} after reconnect", device.friendly_name, cmd.cmd);
+        if let Err(cmd) = run_command(device, receiver, cmd, local).await {
+            requeue_interrupted(&mut retry, cmd, &device.friendly_name);
+            return ConnectionExit::Lost { retry };
         }
+        publish_state(device, local, state_tx);
     }
 
     let mut last_seen = Instant::now();
@@ -314,12 +491,17 @@ async fn handle_connection(
                         return ConnectionExit::AddressChanged { address, port };
                     }
                     Some(cmd) => {
-                        if let Err(retry) = run_command(device, receiver, PendingCommand::new(cmd), local).await {
-                            return ConnectionExit::Lost { retry: Some(retry) };
+                        if let Err(cmd) = run_command(device, receiver, PendingCommand::new(cmd), local).await {
+                            let mut retry = PendingQueue::new();
+                            requeue_interrupted(&mut retry, cmd, &device.friendly_name);
+                            return ConnectionExit::Lost { retry };
                         }
                         // Messages arriving while the command ran are not seen by the
                         // listener below; the command itself proved the link is alive.
                         last_seen = Instant::now();
+                        // The command may have learned new state (e.g. a launched app
+                        // or confirmed playback) that no listener message will report.
+                        publish_state(device, local, state_tx);
                     }
                     None => {
                         // Command channel closed, shut down this device task
@@ -332,7 +514,7 @@ async fn handle_connection(
                 // "connection reset by peer") without waking `receive()`, so check
                 // explicitly. A silent (half-open) link is caught by the ping timeout.
                 if !receiver.is_connected().await {
-                    return ConnectionExit::Lost { retry: None };
+                    return ConnectionExit::lost();
                 }
                 if last_seen.elapsed() > SILENCE_LIMIT {
                     warn!(
@@ -340,11 +522,18 @@ async fn handle_connection(
                         device.friendly_name,
                         last_seen.elapsed().as_secs()
                     );
-                    return ConnectionExit::Lost { retry: None };
+                    return ConnectionExit::lost();
                 }
-                if let Err(e) = receiver.send(&platform, Heartbeat::Ping).await {
-                    debug!("[{}] Heartbeat ping failed: {}", device.friendly_name, e);
-                    return ConnectionExit::Lost { retry: None };
+                match tokio::time::timeout(SEND_TIMEOUT, receiver.send(&platform, Heartbeat::Ping)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        debug!("[{}] Heartbeat ping failed: {}", device.friendly_name, e);
+                        return ConnectionExit::lost();
+                    }
+                    Err(_) => {
+                        warn!("[{}] Heartbeat ping timed out", device.friendly_name);
+                        return ConnectionExit::lost();
+                    }
                 }
             }
             resp = receiver.receive() => {
@@ -357,7 +546,9 @@ async fn handle_connection(
                                 let (changed, should_fetch_media) = apply_receiver_status(status.status, local, receiver);
                                 if should_fetch_media {
                                     if let Some(app) = local.app.clone() {
-                                        fetch_media_status(receiver, &app, local).await;
+                                        if !fetch_media_status(receiver, &app, local).await {
+                                            return ConnectionExit::lost();
+                                        }
                                     }
                                 }
                                 changed
@@ -381,7 +572,7 @@ async fn handle_connection(
                         }
                     }
                     Err(_e) => {
-                        return ConnectionExit::Lost { retry: None };
+                        return ConnectionExit::lost();
                     }
                 }
             }
@@ -397,8 +588,9 @@ pub async fn resolve_address(host: &str) -> anyhow::Result<String> {
         return Ok(host.to_string());
     }
     let addrs: Vec<std::net::SocketAddr> =
-        tokio::net::lookup_host((host, crate::config::CAST_PORT))
+        tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, crate::config::CAST_PORT)))
             .await
+            .map_err(|_| anyhow::anyhow!("resolving '{}' timed out", host))?
             .map_err(|e| anyhow::anyhow!("cannot resolve '{}': {}", host, e))?
             .collect();
     addrs
@@ -427,7 +619,9 @@ async fn ensure_media_session(
     if let Some(id) = local.media_session_id {
         return Ok(id);
     }
-    fetch_media_status(receiver, app, local).await;
+    if !fetch_media_status(receiver, app, local).await {
+        anyhow::bail!("media status request timed out");
+    }
     local
         .media_session_id
         .ok_or_else(|| anyhow::anyhow!("no active media session"))
@@ -624,62 +818,345 @@ async fn execute_command(
             title,
             content_type,
         } => {
-            // Always launch/ensure the Default Media Receiver is active for Load
-            info!(
-                "[{}] Ensuring Default Media Receiver is active for load…",
-                friendly_name
-            );
-            let running = local
-                .app
-                .clone()
-                .filter(|a| a.app_id == AppId::DefaultMediaReceiver);
-            let app = match running {
-                Some(app) => {
-                    debug!("[{}] Default Media Receiver already running", friendly_name);
-                    // Harmless if already connected; required if it is not.
-                    receiver.send(&app, Connection::Connect).await?;
-                    app
-                }
-                None => receiver.launch_app(AppId::DefaultMediaReceiver).await?,
-            };
-            
-            // Update local state immediately so subsequent play/pause can use this app
-            local.app = Some(app.clone());
-            local.active_app_session_id = Some(app.session_id.clone());
-
-            let controller = MediaController::new(app, receiver.clone())?;
-            // Store it so we keep the session ID sync if possible
-            local.media_controller = Some(controller.clone());
-
-            let mut metadata_builder = MusicTrackMediaMetadataBuilder::default();
-            metadata_builder.title(title.as_deref().unwrap_or("mqttcasters stream"));
-            // Add a placeholder artist if it's music metadata
-            metadata_builder.artist("mqttcasters");
-            let metadata = metadata_builder.build().unwrap();
-
-            let media_info = MediaInformationBuilder::default()
-                .content_id(url.clone())
-                .content_type(content_type.as_deref().unwrap_or("audio/mpeg"))
-                .stream_type(StreamType::Live)
-                .metadata(metadata)
-                .build()
-                .unwrap();
-
-            info!(
-                "[{}] Loading media: {} (title: {:?})",
-                friendly_name, url, title
-            );
-
-            if let Err(e) = controller.load(media_info).await {
-                if is_unanswered(&e) {
-                    debug!("[{}] Load request sent, but response was handled by the listener loop.", friendly_name);
-                } else {
-                    warn!("[{}] Load failed: {}", friendly_name, e);
-                    return Err(e.into());
-                }
-            }
-            }
+            load_media(
+                receiver,
+                friendly_name,
+                url,
+                title.as_deref(),
+                content_type.as_deref(),
+                local,
+            )
+            .await?;
+        }
         DeviceCommand::UpdateAddress { .. } => {}
     }
     Ok(())
+}
+
+/// Build the LOAD payload for a music stream.
+fn build_media_info(
+    url: &str,
+    title: Option<&str>,
+    content_type: Option<&str>,
+) -> anyhow::Result<MediaInformation> {
+    let metadata = MusicTrackMediaMetadataBuilder::default()
+        .title(title.unwrap_or("mqttcasters stream"))
+        // Placeholder artist so receivers show the stream as music.
+        .artist("mqttcasters")
+        .build()?;
+    Ok(MediaInformationBuilder::default()
+        .content_id(url)
+        .content_type(content_type.unwrap_or("audio/mpeg"))
+        .stream_type(StreamType::Live)
+        .metadata(metadata)
+        .build()?)
+}
+
+/// Load a stream on the Default Media Receiver and make sure it actually plays.
+///
+/// The cached app can be stale (status messages are missed while the listener is not
+/// waiting, and the device closes idle apps), and a launch can time out after a long
+/// idle period. So a failed attempt is repeated once with a freshly launched receiver.
+async fn load_media(
+    receiver: &Receiver,
+    friendly_name: &str,
+    url: &str,
+    title: Option<&str>,
+    content_type: Option<&str>,
+    local: &mut LocalState,
+) -> anyhow::Result<()> {
+    let media_info = build_media_info(url, title, content_type)?;
+    info!("[{}] Loading media: {} (title: {:?})", friendly_name, url, title);
+
+    let Err(e) = try_load(receiver, friendly_name, &media_info, local, false).await else {
+        return Ok(());
+    };
+    if !receiver.is_connected().await {
+        // Leave it to run_command to reconnect and retry the whole command.
+        return Err(e);
+    }
+    warn!(
+        "[{}] Load of {} failed ({}); relaunching Default Media Receiver and retrying",
+        friendly_name, url, e
+    );
+    try_load(receiver, friendly_name, &media_info, local, true)
+        .await
+        .map_err(|e| anyhow::anyhow!("load of {} failed after relaunching the receiver: {}", url, e))
+}
+
+/// One attempt: get a Default Media Receiver session, send LOAD, confirm playback.
+async fn try_load(
+    receiver: &Receiver,
+    friendly_name: &str,
+    media_info: &MediaInformation,
+    local: &mut LocalState,
+    force_launch: bool,
+) -> anyhow::Result<()> {
+    let app = ensure_media_receiver(receiver, friendly_name, local, force_launch).await?;
+    let controller = MediaController::new(app.clone(), receiver.clone())?;
+    local.media_controller = Some(controller.clone());
+
+    if let Err(e) = controller.load(media_info.clone()).await {
+        if is_unanswered(&e) {
+            // The reply may only have been missed; playback is checked below.
+            debug!("[{}] Load request sent; no direct reply", friendly_name);
+        } else {
+            return Err(anyhow::anyhow!("load rejected: {}", e));
+        }
+    }
+
+    wait_for_playback(receiver, &app, &media_info.content_id, local).await?;
+    info!(
+        "[{}] Playback of {} confirmed ({:?})",
+        friendly_name, media_info.content_id, local.player_state
+    );
+    Ok(())
+}
+
+/// Return a connected Default Media Receiver session.
+///
+/// Unless `force_launch` is set, a running receiver is reused, but only if a fresh
+/// receiver status (not the possibly stale cache) shows it.
+async fn ensure_media_receiver(
+    receiver: &Receiver,
+    friendly_name: &str,
+    local: &mut LocalState,
+    force_launch: bool,
+) -> anyhow::Result<App> {
+    if !force_launch {
+        match receiver.status().await {
+            Ok(status) => {
+                apply_receiver_status(status, local, receiver);
+                let running = local
+                    .app
+                    .clone()
+                    .filter(|a| a.app_id == AppId::DefaultMediaReceiver);
+                if let Some(app) = running {
+                    debug!("[{}] Default Media Receiver already running", friendly_name);
+                    // Harmless if already connected; required if it is not.
+                    receiver.send(&app, Connection::Connect).await?;
+                    return Ok(app);
+                }
+            }
+            Err(e) => debug!(
+                "[{}] Receiver status unavailable ({}); launching Default Media Receiver",
+                friendly_name, e
+            ),
+        }
+    }
+
+    info!("[{}] Launching Default Media Receiver…", friendly_name);
+    let app = receiver
+        .launch_app(AppId::DefaultMediaReceiver)
+        .await
+        .map_err(|e| anyhow::anyhow!("launching Default Media Receiver failed: {}", e))?;
+    if local.active_app_session_id.as_ref() != Some(&app.session_id) {
+        // A new session: the previous media state belongs to the old one.
+        local.media_session_id = None;
+        local.player_state = None;
+        local.current_time = None;
+        local.duration = None;
+    }
+    local.app = Some(app.clone());
+    local.active_app_session_id = Some(app.session_id.clone());
+    Ok(app)
+}
+
+/// Poll the media status until the loaded stream plays (or buffers), applying each
+/// status to `local`.
+async fn wait_for_playback(
+    receiver: &Receiver,
+    app: &App,
+    content_id: &str,
+    local: &mut LocalState,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + PLAYBACK_CONFIRM_TIMEOUT;
+    let mut last_state = None;
+    loop {
+        match query_media_status(receiver, app).await {
+            Ok(Some(status)) => {
+                apply_media_status(&status, local);
+                // A status without media info is accepted; one for other content is not.
+                let ours = status
+                    .media
+                    .as_ref()
+                    .is_none_or(|m| m.content_id == content_id);
+                if ours {
+                    match status.player_state {
+                        PlayerState::Playing | PlayerState::Buffering => return Ok(()),
+                        PlayerState::Idle if matches!(status.idle_reason, Some(IdleReason::Error)) => {
+                            anyhow::bail!("receiver reported a playback error");
+                        }
+                        _ => {}
+                    }
+                }
+                last_state = Some(status.player_state);
+            }
+            Ok(None) => last_state = None,
+            Err(e) => debug!("Media status request failed: {}", e),
+        }
+        if Instant::now() + PLAYBACK_POLL_INTERVAL > deadline {
+            anyhow::bail!(
+                "playback did not start within {} s (last player state: {:?})",
+                PLAYBACK_CONFIRM_TIMEOUT.as_secs(),
+                last_state
+            );
+        }
+        tokio::time::sleep(PLAYBACK_POLL_INTERVAL).await;
+    }
+}
+
+/// Ask an app for its current media status; `None` if it has no media session.
+async fn query_media_status(
+    receiver: &Receiver,
+    app: &App,
+) -> Result<Option<MediaStatus>, cast_sender::Error> {
+    let response = receiver
+        .send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default()))
+        .await?;
+    match response.payload {
+        Payload::Media(MediaPayload::MediaStatus(status)) => Ok(status.status.into_iter().next()),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vol(value: u8) -> PendingCommand {
+        PendingCommand::new(DeviceCommand::SetVolume { value })
+    }
+
+    fn volumes(queue: &PendingQueue) -> Vec<u8> {
+        queue
+            .iter()
+            .map(|p| match p.cmd {
+                DeviceCommand::SetVolume { value } => value,
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pending_queue_keeps_order_and_drops_oldest_when_full() {
+        let mut q = PendingQueue::new();
+        for v in 1..=MAX_PENDING as u8 + 2 {
+            enqueue_pending(&mut q, vol(v), "t");
+        }
+        assert_eq!(volumes(&q), vec![3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn interrupted_command_goes_first_until_max_attempts() {
+        let mut q = PendingQueue::new();
+        enqueue_pending(&mut q, vol(2), "t");
+        requeue_interrupted(&mut q, vol(1), "t");
+        assert_eq!(volumes(&q), vec![1, 2]);
+        assert_eq!(q[0].attempts, 1);
+
+        // Cut off a second time: given up.
+        let again = q.pop_front().unwrap();
+        requeue_interrupted(&mut q, again, "t");
+        assert_eq!(volumes(&q), vec![2]);
+    }
+
+    #[test]
+    fn requeue_respects_capacity() {
+        let mut q = PendingQueue::new();
+        for v in 1..=MAX_PENDING as u8 {
+            enqueue_pending(&mut q, vol(v), "t");
+        }
+        requeue_interrupted(&mut q, vol(0), "t");
+        assert_eq!(volumes(&q), vec![0, 1, 2, 3, 4]);
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn supervise_restarts_after_panic() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let panics = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        let p = panics.clone();
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise(
+                "test".into(),
+                move || {
+                    let r = r.clone();
+                    async move {
+                        if r.fetch_add(1, Ordering::SeqCst) < 2 {
+                            panic!("boom");
+                        }
+                    }
+                },
+                move || {
+                    p.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+                Duration::from_millis(10),
+            ),
+        )
+        .await;
+        assert!(done.is_ok(), "supervisor should end after a normal exit");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert_eq!(panics.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn supervise_stops_when_on_panic_declines() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        supervise(
+            "test".into(),
+            move || {
+                let r = r.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    panic!("boom");
+                }
+            },
+            || false,
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// The pattern used by `spawn_device_thread`: a command queued before a panic
+    /// is still delivered to the restarted loop.
+    #[tokio::test]
+    async fn command_receiver_survives_panic() {
+        let (tx, rx) = channel::<u32>(4);
+        let rx = Arc::new(Mutex::new(rx));
+        let got = Arc::new(AtomicUsize::new(0));
+        let g = got.clone();
+        tx.send(1).await.unwrap();
+        tx.send(2).await.unwrap();
+        drop(tx);
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise(
+                "test".into(),
+                move || {
+                    let rx = rx.clone();
+                    let g = g.clone();
+                    async move {
+                        let mut rx = rx.lock().await;
+                        while let Some(v) = rx.recv().await {
+                            g.fetch_add(1, Ordering::SeqCst);
+                            if v == 1 {
+                                panic!("boom");
+                            }
+                        }
+                    }
+                },
+                || true,
+                Duration::from_millis(10),
+            ),
+        )
+        .await;
+        assert!(done.is_ok());
+        assert_eq!(got.load(Ordering::SeqCst), 2);
+    }
 }
