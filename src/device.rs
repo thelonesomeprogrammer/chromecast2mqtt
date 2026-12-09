@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -134,20 +135,55 @@ const PLAYBACK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the media status is polled while waiting for playback.
 const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// At most this many commands wait for the device to come back; when full, the
+/// oldest is dropped. Enough for e.g. "set volume, then load" sent while it boots.
+const MAX_PENDING: usize = 5;
+/// A command cut off by a dropped connection this many times is given up.
+const MAX_ATTEMPTS: u8 = 2;
+
 /// A command waiting to be (re)sent once the device is reachable again.
 struct PendingCommand {
     cmd: DeviceCommand,
     since: Instant,
+    /// How often the command was cut off by a dropped connection.
+    attempts: u8,
 }
 
 impl PendingCommand {
     fn new(cmd: DeviceCommand) -> Self {
-        Self { cmd, since: Instant::now() }
+        Self { cmd, since: Instant::now(), attempts: 0 }
     }
 
     fn is_fresh(&self) -> bool {
         self.since.elapsed() <= PENDING_TTL
     }
+}
+
+/// Commands waiting for the connection, oldest first.
+type PendingQueue = VecDeque<PendingCommand>;
+
+/// Queue a command received while the device is unreachable, dropping the oldest
+/// one if the queue is full.
+fn enqueue_pending(queue: &mut PendingQueue, cmd: PendingCommand, name: &str) {
+    if queue.len() >= MAX_PENDING
+        && let Some(dropped) = queue.pop_front()
+    {
+        warn!("[{}] Pending command queue full; dropping {}", name, dropped.cmd);
+    }
+    queue.push_back(cmd);
+}
+
+/// Put a command that was cut off by a dropped connection back at the front of the
+/// queue, unless it has been cut off too often already.
+fn requeue_interrupted(queue: &mut PendingQueue, mut cmd: PendingCommand, name: &str) {
+    cmd.attempts += 1;
+    if cmd.attempts >= MAX_ATTEMPTS {
+        warn!("[{}] Giving up on {} after {} interrupted attempts", name, cmd.cmd, cmd.attempts);
+        return;
+    }
+    info!("[{}] Will retry {} after reconnecting", name, cmd.cmd);
+    queue.push_front(cmd);
+    queue.truncate(MAX_PENDING);
 }
 
 /// Why [`handle_connection`] returned.
@@ -156,8 +192,15 @@ enum ConnectionExit {
     Shutdown,
     /// A new address was discovered; reconnect to it.
     AddressChanged { address: String, port: u16 },
-    /// The connection was lost; `retry` holds the command that was cut off, if any.
-    Lost { retry: Option<PendingCommand> },
+    /// The connection was lost; `retry` holds the commands still to run, oldest first.
+    Lost { retry: PendingQueue },
+}
+
+impl ConnectionExit {
+    /// The connection was lost with no commands left to run.
+    fn lost() -> Self {
+        ConnectionExit::Lost { retry: PendingQueue::new() }
+    }
 }
 
 async fn run_device_loop(
@@ -167,8 +210,8 @@ async fn run_device_loop(
     reconnect_delay: Duration,
 ) {
     let mut local = LocalState::default();
-    // A command that should run as soon as the connection is back.
-    let mut pending: Option<PendingCommand> = None;
+    // Commands that should run as soon as the connection is back, oldest first.
+    let mut pending = PendingQueue::new();
     // Whether the next failure may reconnect at once instead of waiting.
     let mut fast_reconnect = true;
     loop {
@@ -199,7 +242,17 @@ async fn run_device_loop(
                 // A fresh connection starts without knowledge of the device's sessions.
                 local.reset_sessions();
                 let started = Instant::now();
-                let retry = pending.take().filter(|p| p.is_fresh());
+                let stale = pending.len();
+                pending.retain(|p| p.is_fresh());
+                if pending.len() < stale {
+                    info!(
+                        "[{}] Dropping {} pending command(s) older than {} s",
+                        device.friendly_name,
+                        stale - pending.len(),
+                        PENDING_TTL.as_secs()
+                    );
+                }
+                let retry = std::mem::take(&mut pending);
                 let exit = handle_connection(
                     &device, &receiver, &state_tx, cmd_rx, &mut local, retry,
                 )
@@ -224,10 +277,11 @@ async fn run_device_loop(
                     }
                     ConnectionExit::Lost { retry } => {
                         warn!("[{}] Connection to device lost", device.friendly_name);
-                        if let Some(ref r) = retry {
+                        if !retry.is_empty() {
                             info!(
-                                "[{}] Will retry {} after reconnecting",
-                                device.friendly_name, r.cmd
+                                "[{}] {} command(s) will run after reconnecting",
+                                device.friendly_name,
+                                retry.len()
                             );
                         }
                         pending = retry;
@@ -284,7 +338,7 @@ async fn run_device_loop(
                     }
                     Some(other) => {
                         info!("[{}] Device offline; will run {} once reconnected", device.friendly_name, other);
-                        pending = Some(PendingCommand::new(other));
+                        enqueue_pending(&mut pending, PendingCommand::new(other), &device.friendly_name);
                         break;
                     }
                     None => return, // bridge shut down
@@ -387,7 +441,7 @@ async fn handle_connection(
     state_tx: &Sender<StateUpdate>,
     cmd_rx: &mut MpscReceiver<DeviceCommand>,
     local: &mut LocalState,
-    retry: Option<PendingCommand>,
+    mut retry: PendingQueue,
 ) -> ConnectionExit {
     // Initial status fetch
     let initial = match tokio::time::timeout(REQUEST_TIMEOUT, receiver.status()).await {
@@ -412,12 +466,14 @@ async fn handle_connection(
         }
     }
 
-    // Replay a command that was cut off by the previous connection drop. It is
-    // retried only once: if it fails again it is dropped.
-    if let Some(cmd) = retry {
-        info!("[{}] Retrying {} after reconnect", device.friendly_name, cmd.cmd);
-        if run_command(device, receiver, cmd, local).await.is_err() {
-            return ConnectionExit::Lost { retry: None };
+    // Run the commands that queued up while the device was unreachable (or were cut
+    // off by the previous drop), in order. A command interrupted again goes back to
+    // the front of the queue until it reaches MAX_ATTEMPTS.
+    while let Some(cmd) = retry.pop_front() {
+        info!("[{}] Running queued {} after reconnect", device.friendly_name, cmd.cmd);
+        if let Err(cmd) = run_command(device, receiver, cmd, local).await {
+            requeue_interrupted(&mut retry, cmd, &device.friendly_name);
+            return ConnectionExit::Lost { retry };
         }
         publish_state(device, local, state_tx);
     }
@@ -435,8 +491,10 @@ async fn handle_connection(
                         return ConnectionExit::AddressChanged { address, port };
                     }
                     Some(cmd) => {
-                        if let Err(retry) = run_command(device, receiver, PendingCommand::new(cmd), local).await {
-                            return ConnectionExit::Lost { retry: Some(retry) };
+                        if let Err(cmd) = run_command(device, receiver, PendingCommand::new(cmd), local).await {
+                            let mut retry = PendingQueue::new();
+                            requeue_interrupted(&mut retry, cmd, &device.friendly_name);
+                            return ConnectionExit::Lost { retry };
                         }
                         // Messages arriving while the command ran are not seen by the
                         // listener below; the command itself proved the link is alive.
@@ -456,7 +514,7 @@ async fn handle_connection(
                 // "connection reset by peer") without waking `receive()`, so check
                 // explicitly. A silent (half-open) link is caught by the ping timeout.
                 if !receiver.is_connected().await {
-                    return ConnectionExit::Lost { retry: None };
+                    return ConnectionExit::lost();
                 }
                 if last_seen.elapsed() > SILENCE_LIMIT {
                     warn!(
@@ -464,17 +522,17 @@ async fn handle_connection(
                         device.friendly_name,
                         last_seen.elapsed().as_secs()
                     );
-                    return ConnectionExit::Lost { retry: None };
+                    return ConnectionExit::lost();
                 }
                 match tokio::time::timeout(SEND_TIMEOUT, receiver.send(&platform, Heartbeat::Ping)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         debug!("[{}] Heartbeat ping failed: {}", device.friendly_name, e);
-                        return ConnectionExit::Lost { retry: None };
+                        return ConnectionExit::lost();
                     }
                     Err(_) => {
                         warn!("[{}] Heartbeat ping timed out", device.friendly_name);
-                        return ConnectionExit::Lost { retry: None };
+                        return ConnectionExit::lost();
                     }
                 }
             }
@@ -489,7 +547,7 @@ async fn handle_connection(
                                 if should_fetch_media {
                                     if let Some(app) = local.app.clone() {
                                         if !fetch_media_status(receiver, &app, local).await {
-                                            return ConnectionExit::Lost { retry: None };
+                                            return ConnectionExit::lost();
                                         }
                                     }
                                 }
@@ -514,7 +572,7 @@ async fn handle_connection(
                         }
                     }
                     Err(_e) => {
-                        return ConnectionExit::Lost { retry: None };
+                        return ConnectionExit::lost();
                     }
                 }
             }
@@ -965,6 +1023,53 @@ async fn query_media_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vol(value: u8) -> PendingCommand {
+        PendingCommand::new(DeviceCommand::SetVolume { value })
+    }
+
+    fn volumes(queue: &PendingQueue) -> Vec<u8> {
+        queue
+            .iter()
+            .map(|p| match p.cmd {
+                DeviceCommand::SetVolume { value } => value,
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pending_queue_keeps_order_and_drops_oldest_when_full() {
+        let mut q = PendingQueue::new();
+        for v in 1..=MAX_PENDING as u8 + 2 {
+            enqueue_pending(&mut q, vol(v), "t");
+        }
+        assert_eq!(volumes(&q), vec![3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn interrupted_command_goes_first_until_max_attempts() {
+        let mut q = PendingQueue::new();
+        enqueue_pending(&mut q, vol(2), "t");
+        requeue_interrupted(&mut q, vol(1), "t");
+        assert_eq!(volumes(&q), vec![1, 2]);
+        assert_eq!(q[0].attempts, 1);
+
+        // Cut off a second time: given up.
+        let again = q.pop_front().unwrap();
+        requeue_interrupted(&mut q, again, "t");
+        assert_eq!(volumes(&q), vec![2]);
+    }
+
+    #[test]
+    fn requeue_respects_capacity() {
+        let mut q = PendingQueue::new();
+        for v in 1..=MAX_PENDING as u8 {
+            enqueue_pending(&mut q, vol(v), "t");
+        }
+        requeue_interrupted(&mut q, vol(0), "t");
+        assert_eq!(volumes(&q), vec![0, 1, 2, 3, 4]);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
