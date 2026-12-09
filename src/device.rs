@@ -4,6 +4,7 @@ use cast_sender::namespace::media::{
     GetStatusRequestData, Media as MediaPayload, MediaInformationBuilder,
     MusicTrackMediaMetadataBuilder, PlayerState, RequestData, StreamType,
 };
+use cast_sender::namespace::connection::Connection;
 use cast_sender::namespace::heartbeat::Heartbeat;
 use cast_sender::namespace::receiver::Receiver as ReceiverPayload;
 use cast_sender::{App, AppId, MediaController, Payload, Receiver, Response};
@@ -44,6 +45,8 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(30);
 const PENDING_TTL: Duration = Duration::from_secs(60);
 /// A connection that stayed up this long re-enables an immediate reconnect.
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+/// How often a running command checks whether the connection was dropped under it.
+const LINK_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// A command waiting to be (re)sent once the device is reachable again.
 struct PendingCommand {
@@ -211,7 +214,11 @@ async fn run_command(
     cmd: PendingCommand,
     local: &mut LocalState,
 ) -> Result<(), PendingCommand> {
-    match execute_command(receiver, &device.friendly_name, &cmd.cmd, local).await {
+    let result = tokio::select! {
+        r = execute_command(receiver, &device.friendly_name, &cmd.cmd, local) => r,
+        _ = wait_for_disconnect(receiver) => Err(anyhow::anyhow!("connection closed by device")),
+    };
+    match result {
         Ok(()) => Ok(()),
         Err(e) => {
             if connection_alive(receiver).await {
@@ -223,6 +230,36 @@ async fn run_command(
                     device.friendly_name, cmd.cmd, e
                 );
                 Err(cmd)
+            }
+        }
+    }
+}
+
+/// Resolve once the library has dropped the connection (it does so on a read error
+/// such as "connection reset by peer"). Requests sent on a dead link otherwise wait
+/// the library's full 10 s response timeout before failing.
+async fn wait_for_disconnect(receiver: &Receiver) {
+    while receiver.is_connected().await {
+        tokio::time::sleep(LINK_CHECK_INTERVAL).await;
+    }
+}
+
+/// Open the virtual connection to an app's transport and ask for its media status.
+///
+/// The cast protocol requires a CONNECT to an app's transport before any message is
+/// sent to it; some devices reset the whole TCP connection otherwise.
+async fn fetch_media_status(receiver: &Receiver, app: &App, local: &mut LocalState) {
+    if let Err(e) = receiver.send(app, Connection::Connect).await {
+        debug!("Connecting to app transport {} failed: {}", app.transport_id, e);
+        return;
+    }
+    if let Ok(response) = receiver
+        .send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default()))
+        .await
+    {
+        if let Payload::Media(MediaPayload::MediaStatus(status)) = response.payload {
+            if let Some(entry) = status.status.first() {
+                apply_media_status(entry, local);
             }
         }
     }
@@ -245,8 +282,8 @@ async fn handle_connection(
     if let Ok(status) = receiver.status().await {
         let (changed, should_fetch_media) = apply_receiver_status(status, local, receiver);
         if should_fetch_media {
-            if let Some(ref app) = local.app {
-                let _ = receiver.send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default())).await;
+            if let Some(app) = local.app.clone() {
+                fetch_media_status(receiver, &app, local).await;
             }
         }
         if changed {
@@ -319,8 +356,8 @@ async fn handle_connection(
                                 debug!("[{}] Receiver status received", device.friendly_name);
                                 let (changed, should_fetch_media) = apply_receiver_status(status.status, local, receiver);
                                 if should_fetch_media {
-                                    if let Some(ref app) = local.app {
-                                        let _ = receiver.send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default())).await;
+                                    if let Some(app) = local.app.clone() {
+                                        fetch_media_status(receiver, &app, local).await;
                                     }
                                 }
                                 changed
@@ -390,14 +427,7 @@ async fn ensure_media_session(
     if let Some(id) = local.media_session_id {
         return Ok(id);
     }
-    let response = receiver
-        .send_request(app, MediaPayload::GetStatus(GetStatusRequestData::default()))
-        .await?;
-    if let Payload::Media(MediaPayload::MediaStatus(status)) = response.payload {
-        if let Some(entry) = status.status.first() {
-            apply_media_status(entry, local);
-        }
-    }
+    fetch_media_status(receiver, app, local).await;
     local
         .media_session_id
         .ok_or_else(|| anyhow::anyhow!("no active media session"))
@@ -599,7 +629,19 @@ async fn execute_command(
                 "[{}] Ensuring Default Media Receiver is active for load…",
                 friendly_name
             );
-            let app = receiver.launch_app(AppId::DefaultMediaReceiver).await?;
+            let running = local
+                .app
+                .clone()
+                .filter(|a| a.app_id == AppId::DefaultMediaReceiver);
+            let app = match running {
+                Some(app) => {
+                    debug!("[{}] Default Media Receiver already running", friendly_name);
+                    // Harmless if already connected; required if it is not.
+                    receiver.send(&app, Connection::Connect).await?;
+                    app
+                }
+                None => receiver.launch_app(AppId::DefaultMediaReceiver).await?,
+            };
             
             // Update local state immediately so subsequent play/pause can use this app
             local.app = Some(app.clone());
