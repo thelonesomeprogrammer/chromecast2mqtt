@@ -110,6 +110,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for a request/response exchange (cast_sender waits 10 s for the
 /// reply, but not for the write before it).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound for a whole command, so a write that never completes cannot block the
+/// device task. Generous: a Load may launch the receiver and retry once.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// Upper bound for resolving a device host name.
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -300,7 +303,9 @@ async fn run_command(
     local: &mut LocalState,
 ) -> Result<(), PendingCommand> {
     let result = tokio::select! {
-        r = execute_command(receiver, &device.friendly_name, &cmd.cmd, local) => r,
+        r = tokio::time::timeout(COMMAND_TIMEOUT, execute_command(receiver, &device.friendly_name, &cmd.cmd, local)) => {
+            r.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {} s", COMMAND_TIMEOUT.as_secs())))
+        }
         _ = wait_for_disconnect(receiver) => Err(anyhow::anyhow!("connection closed by device")),
     };
     match result {
