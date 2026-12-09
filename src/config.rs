@@ -32,6 +32,26 @@ pub struct Config {
     #[arg(long, env = "MQTT_CLIENT_ID")]
     pub client_id: Option<String>,
 
+    /// Start a clean MQTT session on every connect (default: `false`).
+    ///
+    /// With `false` the broker keeps the bridge's subscription and queues QoS 1
+    /// commands while the bridge is disconnected (broker blip or restart), and
+    /// delivers them on reconnect. Requires a stable `MQTT_CLIENT_ID`.
+    #[arg(
+        long,
+        env = "MQTT_CLEAN_SESSION",
+        default_value = "false",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub clean_session: bool,
+
+    /// Maximum age in seconds of a command carrying a `"timestamp"` field;
+    /// older commands (e.g. queued by the broker during a long outage) are
+    /// dropped. `0` disables the check (default: `60`).
+    #[arg(long, env = "COMMAND_MAX_AGE", default_value = "60")]
+    pub command_max_age_secs: u64,
+
     /// Seconds between Chromecast reconnection attempts (default: `15`)
     #[arg(long, env = "RECONNECT_DELAY", default_value = "15")]
     pub reconnect_delay_secs: u64,
@@ -71,6 +91,12 @@ impl Config {
             Some(h) => format!("mqttcasters-{}", h),
             None => format!("mqttcasters-{}", std::process::id()),
         }
+    }
+
+    /// Maximum accepted age of a timestamped command, or `None` when disabled.
+    pub fn command_max_age(&self) -> Option<std::time::Duration> {
+        (self.command_max_age_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.command_max_age_secs))
     }
 
     /// Parse `CAST_DEVICES` into device entries.
@@ -163,6 +189,26 @@ mod tests {
         assert_eq!(d[2].address, "fe80::1");
         assert_eq!(d[3].friendly_name, "10.0.0.5");
         assert_eq!(d[3].topic_name, "10_0_0_5");
+    }
+
+    #[test]
+    fn session_and_max_age_options() {
+        let cfg = Config::try_parse_from(["mqttcasters"]).unwrap();
+        if std::env::var_os("MQTT_CLEAN_SESSION").is_none() {
+            assert!(!cfg.clean_session);
+        }
+        let cfg = Config::try_parse_from([
+            "mqttcasters",
+            "--clean-session",
+            "true",
+            "--command-max-age-secs",
+            "0",
+        ])
+        .unwrap();
+        assert!(cfg.clean_session);
+        assert_eq!(cfg.command_max_age(), None);
+        let cfg = Config::try_parse_from(["mqttcasters", "--command-max-age-secs", "30"]).unwrap();
+        assert_eq!(cfg.command_max_age(), Some(std::time::Duration::from_secs(30)));
     }
 
     #[test]

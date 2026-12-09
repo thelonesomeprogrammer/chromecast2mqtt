@@ -79,3 +79,24 @@ mosquitto_pub -h localhost -t "mqttcasters/living_room_tv/set" -m '{"command":"s
 ```bash
 mosquitto_pub -h localhost -t "mqttcasters/living_room_tv/set" -m '{"command":"load","url":"http://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4","title":"Big Buck Bunny"}'
 ```
+
+### Scheduled commands, retained messages and timestamps
+
+Send commands with QoS 1 (`-q 1`) and **never** with the retain flag (`-r`):
+retained commands are ignored by the bridge, because they would be replayed on
+every reconnect. If you published one by mistake, clear it with an empty
+retained message:
+```bash
+mosquitto_pub -h localhost -t "mqttcasters/living_room_tv/set" -r -n
+```
+
+The bridge keeps a persistent MQTT session, so the broker queues QoS 1 commands
+while the bridge is offline and delivers them when it reconnects. For scheduled
+jobs (cron, Home Assistant, Node-RED) add a `"timestamp"` (unix seconds or
+milliseconds) so a command delivered too late — older than `COMMAND_MAX_AGE`,
+60 s by default — is dropped instead of, say, starting the alarm music hours later:
+```bash
+mosquitto_pub -h localhost -q 1 -t "mqttcasters/living_room_tv/set" \
+  -m "{\"command\":\"load\",\"url\":\"http://nas.lan/wakeup.mp3\",\"timestamp\":$(date +%s)}"
+```
+Commands without a timestamp are always executed.
